@@ -5,7 +5,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 CONFIG=Path.home()/'.config'/'four-systems'/'postgres.json'
-TABLES=('cards','attempts','work','goals','reviews','jobs','calls','checks','ticks','quizzes','quiz_attempts','reel_metrics','study_sessions','practice_papers')
+TABLES=('cards','attempts','work','goals','reviews','jobs','calls','validation_holds','checks','ticks','quizzes','quiz_attempts','reel_metrics','study_sessions','practice_papers')
 AUTH_TABLES=('web_sessions','login_attempts','web_state')
 ROLE='four_systems_app'
 

@@ -46,7 +46,15 @@ def restore(db,data):
                 values=[]
                 for original in data[t]:
                     row=dict(original)
-                    if t=='work': row.setdefault('post_id','')
+                    if t=='work':
+                        row.setdefault('post_id','')
+                        row.setdefault('source_job',None)
+                    if t=='jobs':
+                        row.setdefault('requested_provider',row.get('provider',''))
+                        row.setdefault('executed_provider',row.get('provider','') if row.get('state') in ('Draft','Accepted','Running','Sample') else '')
+                        row.setdefault('route_approved',0)
+                    if t=='goals':
+                        row.setdefault('priority',1)
                     if set(row)!=set(cols): raise ValueError('Unexpected fields in '+t)
                     if t=='jobs' and row['state'] in ('Running','Queued'):
                         row.update(state='Paused',detail='Imported job. Verify its source before retrying.')

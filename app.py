@@ -1,9 +1,9 @@
 """A local study, project, and content journal. Run with python3 app.py."""
 import contextvars
-from datetime import date
+from datetime import date, timedelta
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import json, os
+import json, os, re
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl, urlencode
 import secrets
@@ -14,6 +14,7 @@ import ui, engine, git_inspect, analytics, study_timer, practice_paper, calendar
 from workflows import (
     STAGES, QUIZ_OPTIONS, next_review, study_prompt, work_prompt,
     week_summary, coach_prompt, validate_quiz, grade_quiz,
+    normalize_goal, classify_goal_match,
 )
 
 BASE = Path(__file__).resolve().parent
@@ -35,9 +36,11 @@ def rows(db, sql, args=()):
     return [dict(r) for r in db.execute(sql, args)]
 
 def summary(db):
-    return week_summary(study_timer.now_ist().date(),
+    snaps = rows(db, 'SELECT * FROM reel_metrics')
+    effective_work = analytics.effective_work_items(rows(db, 'SELECT * FROM work'), snaps)
+    return week_summary(study_timer.today_ist(),
         rows(db, 'SELECT a.*,c.topic,c.question FROM attempts a JOIN cards c ON a.card=c.id ORDER BY a.id DESC'),
-        rows(db, 'SELECT * FROM cards'), rows(db, 'SELECT * FROM work'),
+        rows(db, 'SELECT * FROM cards'), effective_work,
         rows(db, 'SELECT * FROM goals ORDER BY id DESC'),
         rows(db, 'SELECT * FROM quiz_attempts ORDER BY id DESC'),
         rows(db, 'SELECT * FROM study_sessions ORDER BY id DESC'))
@@ -73,7 +76,7 @@ def _clear_preview(db):
 def save(db, data):
     """All edits happen here. The return value selects the next screen."""
     action = data['action']
-    today = date.today()
+    today = study_timer.today_ist()
     day = today.isoformat()
     ident = int(data.get('id') or 0)
     def required(key):
@@ -88,10 +91,18 @@ def save(db, data):
             db.execute('INSERT INTO checks VALUES(%s)',(key,))
         return '/tasks#'+key
     if action=='submit':
-        engine.queue(db,required('kind'),required('source'))
+        kind=required('kind')
+        req_prov=data.get('requested_provider') or data.get('route_'+kind) or None
+        engine.queue(db,kind,required('source'),requested_provider=req_prov)
         return '/jobs'
-    if action in ['retry','dismiss','accept']:
-        engine.decide(db,ident,action)
+    if action in ['retry','dismiss','accept','approve_route']:
+        selected_indices=None
+        if action=='accept' and data.get('goal_preview')=='1':
+            raw_idxs=data.get('goal_idx') or []
+            if isinstance(raw_idxs,str):
+                raw_idxs=[raw_idxs] if raw_idxs else []
+            selected_indices={int(x) for x in raw_idxs if str(x).isdecimal()}
+        engine.decide(db,ident,action,selected_indices=selected_indices)
         return '/jobs'
     if action == 'card':
         values = (required('topic'),data['notes'],required('question'),required('answer'))
@@ -137,17 +148,40 @@ def save(db, data):
             if data.get(key) and (not data[key].isascii() or not data[key].isdecimal() or len(data[key])>18):
                 raise ValueError(key)
         post_id = analytics.validate_post_id(data.get('post_id',''),allow_empty=True) if action == 'create' else ''
+        source_job = int(data['source_job']) if str(data.get('source_job','')).isdecimal() else None
         values = (required('title'),required('brief'),data['stage'],data['evidence'],
                   data['next_step'],data.get('views',''),data.get('saves',''),post_id,day)
         if ident:
             db.execute('UPDATE work SET title=%s,brief=%s,stage=%s,evidence=%s,next_step=%s,views=%s,saves=%s,post_id=%s,updated=%s WHERE id=%s AND kind=%s',
                        values+(ident,action))
         else:
-            ident = db.execute('INSERT INTO work(title,brief,stage,evidence,next_step,views,saves,post_id,updated,created,kind) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
-                               values+(day,action)).fetchone()['id']
+            ident = db.execute('INSERT INTO work(title,brief,stage,evidence,next_step,views,saves,post_id,updated,created,kind,source_job) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
+                               values+(day,action,source_job)).fetchone()['id']
         return f'/{action}?id={ident}'
     if action == 'goal':
-        db.execute('INSERT INTO goals(title,updated) VALUES(%s,%s)',(required('title'),day))
+        title = required('title')
+        norm = normalize_goal(title)
+        if not norm:
+            raise ValueError('title')
+        existing_open = rows(db,'SELECT id,title,priority FROM goals WHERE done=0')
+        dup = next((g for g in existing_open if normalize_goal(g['title']) == norm), None)
+        if dup:
+            db.execute('UPDATE goals SET updated=%s WHERE id=%s',(day,dup['id']))
+        else:
+            active_open = sum(1 for g in existing_open if g.get('priority',1) == 1)
+            prio = 1 if active_open < 3 else 0
+            db.execute('INSERT INTO goals(title,updated,priority) VALUES(%s,%s,%s)',(title,day,prio))
+    elif action == 'goal_priority':
+        mode = data.get('mode','')
+        if mode == 'backlog':
+            db.execute('UPDATE goals SET priority=0,updated=%s WHERE id=%s AND done=0',(day,ident))
+        elif mode == 'promote':
+            active_open = db.execute('SELECT count(*) AS n FROM goals WHERE done=0 AND priority=1 AND id<>%s',(ident,)).fetchone()['n']
+            if active_open >= 3:
+                raise ValueError('Choose at most 3 active weekly priorities. Move one priority to Backlog or mark it Done first.')
+            db.execute('UPDATE goals SET priority=1,updated=%s WHERE id=%s AND done=0',(day,ident))
+        else:
+            raise ValueError('action')
     elif action == 'toggle':
         db.execute('UPDATE goals SET done=1-done,updated=%s WHERE id=%s',(day,ident))
     elif action == 'reflection':
@@ -185,7 +219,7 @@ def save(db, data):
         file_arg = '' if _in_cloud() else data.get('file_path','')
         raw = analytics.load_export_text(data.get('json_text',''),file_arg)
         reels = rows(db,"SELECT * FROM work WHERE kind='create'")
-        snaps = rows(db,'SELECT post_id,observed_at FROM reel_metrics')
+        snaps = rows(db,'SELECT post_id,observed_at,views,saves,extra FROM reel_metrics')
         plan = analytics.plan_import(raw,reels,snaps)
         _set_preview(db,{'raw':raw,'digest':plan['digest']})
         return '/create?analytics_preview=1#analytics'
@@ -196,11 +230,13 @@ def save(db, data):
         if not data.get('digest') or data.get('digest') != saved.get('digest'):
             raise ValueError('Preview mismatch. Preview changes again before importing.')
         reels = rows(db,"SELECT * FROM work WHERE kind='create' FOR UPDATE")
-        snaps = rows(db,'SELECT post_id,observed_at FROM reel_metrics')
+        snaps = rows(db,'SELECT post_id,observed_at,views,saves,extra FROM reel_metrics')
         plan = analytics.plan_import(saved['raw'],reels,snaps)
         if plan['digest'] != saved['digest']:
             raise ValueError('Records changed since preview. Preview again.')
         for item in plan['items']:
+            if item['is_noop']:
+                continue
             db.execute(
                 'INSERT INTO reel_metrics(work_id,post_id,observed_at,views,saves,extra,created) VALUES(%s,%s,%s,%s,%s,%s,%s)',
                 (item['work_id'],item['post_id'],item['observed_at'],item['views'],item['saves'],Jsonb(item['extra']),day),
@@ -274,7 +310,7 @@ def timer_section(db):
     active = db.execute("SELECT * FROM study_sessions WHERE state IN ('Running','Paused') LIMIT 1").fetchone()
     completed = rows(db,"SELECT * FROM study_sessions WHERE state='Completed' ORDER BY ended_at DESC,id DESC LIMIT 12")
     all_completed = rows(db,"SELECT * FROM study_sessions WHERE state='Completed'")
-    tstat = study_timer.summarize_window(study_timer.now_ist().date(),all_completed)
+    tstat = study_timer.summarize_window(study_timer.today_ist(),all_completed)
 
     left = '<section id="timer"><h2>Study session timer</h2>'
     left += '<small>Measures active study time excluding pauses in Asia/Kolkata (IST). Planned estimates stay separate from observed time.</small>'
@@ -315,7 +351,7 @@ def timer_section(db):
         right += (
             f"<article><div class=\"split\"><b>{h(s['topic'])}</b>"
             f"<span class=\"tag\">{h(study_timer.minutes_label(s['active_seconds']))} observed</span></div>"
-            f"<small>{h(s['started_at'])} → {h(s['ended_at'])}{h(est_txt)}</small></article>"
+            f"<small>{h(study_timer.format_ist(s['started_at']))} → {h(study_timer.format_ist(s['ended_at']))}{h(est_txt)}</small></article>"
         )
     right += '</section>'
     return grid(left,right)
@@ -450,7 +486,7 @@ def practice_paper_section(db):
         right += (
             f"<article><div class=\"split\"><b>Score: {p['score']} / {p['total']}</b>"
             f"<span class=\"tag\">{h(study_timer.minutes_label(p['duration_seconds']))}</span></div>"
-            f"<small>Completed {h(p['submitted_at'])}</small></article>"
+            f"<small>Completed {h(study_timer.format_ist(p['submitted_at']))}</small></article>"
         )
     right += '</section>'
     return grid(left,right)
@@ -458,7 +494,7 @@ def practice_paper_section(db):
 def study(db, ident, example, args=None):
     args = args or {}
     cards = rows(db,'SELECT * FROM cards ORDER BY due,id')
-    due = [c for c in cards if c['due'] <= date.today().isoformat()]
+    due = [c for c in cards if c['due'] <= study_timer.today_ist().isoformat()]
     card = next((c for c in cards if c['id']==ident),{})
     if example:
         card = dict(topic='DBMS · Keys',notes='A candidate key is a minimal superkey. I often forget what minimal means.',
@@ -495,7 +531,7 @@ def study(db, ident, example, args=None):
 
 def git_section(args):
     if _in_cloud():
-        left = '<section id="git-summary"><h2>Read-only Git repository</h2>'
+        left = '<section id="git-summary"><div class="split"><h2>Read-only Git repository</h2><span class="tag">Mac-only</span></div>'
         left += '<p>Local Mac Git directory inspection runs on your MacBook dashboard (<code>http://127.0.0.1:4747</code>).</p>'
         left += '<small>From your phone or cloud browser, paste a sanitised diff or feature brief directly into Build above or Jobs.</small></section>'
         right = '<section><h2>Mac worker bridge</h2><p>Any Build job queued from your phone is stored in Supabase and processed automatically by your Mac worker when your laptop wakes.</p></section>'
@@ -558,40 +594,51 @@ def git_section(args):
     right += '</section>'
     return grid(left,right)
 
-def analytics_section(db, args):
+def analytics_section(db, args, form_data=None):
     args = args or {}
+    form_data = form_data or {}
     saved_preview = _get_preview(db)
     sample_json = ''
-    if 'analytics_example' in args:
-        sample_json = json.dumps({
-            'posts': [
-                {
-                    'post_id': 'reel-overfitting-01',
-                    'observed_at': '2026-12-26T18:00:00+05:30',
-                    'views': 2000,
-                    'saves': 12,
-                    'watch_time_sec': 14200,
-                    'shares': 19,
-                    'follows': 5,
-                },
-                {
-                    'post_id': 'reel-generalisation-02',
-                    'observed_at': '2026-12-26T18:05:00+05:30',
-                    'views': 0,
-                    'saves': 0,
-                    'shares': 0,
-                    'window': '0h-initial',
-                },
-            ]
-        }, indent=2)
+    sample_file = ''
+    if form_data.get('action') == 'analytics_preview':
+        sample_json = form_data.get('json_text','')
+        sample_file = form_data.get('file_path','')
+    elif 'analytics_example' in args:
+        sample_day = (study_timer.today_ist() - timedelta(days=1)).isoformat()
+        existing_posts = [
+            r['post_id'] for r in rows(db,"SELECT post_id FROM work WHERE kind='create' AND post_id<>'' ORDER BY id")
+        ]
+        p1 = existing_posts[0] if existing_posts else 'reel-overfitting-01'
+        p2 = existing_posts[1] if len(existing_posts) > 1 else None
+        posts = [
+            {
+                'post_id': p1,
+                'observed_at': f'{sample_day}T18:00:00+05:30',
+                'views': 2000,
+                'saves': 12,
+                'watch_time_sec': 14200,
+                'shares': 19,
+                'follows': 5,
+            }
+        ]
+        if p2:
+            posts.append({
+                'post_id': p2,
+                'observed_at': f'{sample_day}T18:05:00+05:30',
+                'views': 0,
+                'saves': 0,
+                'shares': 0,
+                'window': '0h-initial',
+            })
+        sample_json = json.dumps({'posts': posts}, indent=2)
     elif args.get('analytics_preview') == '1' and saved_preview:
         sample_json = saved_preview.get('raw','')
 
     left = '<section id="analytics"><div class="split"><h2>Local JSON reel analytics</h2><a href="/create?analytics_example=1#analytics">Try sample JSON</a></div>'
-    left += '<small>Match exports by Stable post ID, capture observation time, reject duplicates, preserve unknown metrics and preview before import. No social login is accessed.</small>'
+    left += '<small>Match exports by Stable post ID, capture observation time (10-minute clock tolerance), treat identical re-imports as no-ops, preserve unknown metrics and preview before import.</small>'
     left += form('analytics_preview')
     if not _in_cloud():
-        left += field('file_path','Optional local .json file path',hint='/path/to/reels-export.json')
+        left += field('file_path','Optional local .json file path',sample_file,hint='/path/to/reels-export.json')
     left += field('json_text','Paste JSON export' if _in_cloud() else 'Or paste local JSON export',sample_json,lines=8)
     left += '<button>Preview changes</button></form></section>'
 
@@ -599,9 +646,11 @@ def analytics_section(db, args):
     if args.get('analytics_preview') == '1' and saved_preview:
         try:
             reels = rows(db,"SELECT * FROM work WHERE kind='create'")
-            snaps = rows(db,'SELECT post_id,observed_at FROM reel_metrics')
+            snaps = rows(db,'SELECT post_id,observed_at,views,saves,extra FROM reel_metrics')
             plan = analytics.plan_import(saved_preview['raw'],reels,snaps)
-            right += '<b>Pending import preview (nothing saved yet)</b>'
+            new_count = sum(1 for i in plan['items'] if not i['is_noop'])
+            noop_count = sum(1 for i in plan['items'] if i['is_noop'])
+            right += f'<b>Pending import preview (nothing saved yet) · {new_count} new, {noop_count} unchanged no-op</b>'
             for item in plan['items']:
                 rate_label = (
                     f"{item['rate_per_1000']:.1f} saves per 1,000 views"
@@ -609,18 +658,36 @@ def analytics_section(db, args):
                     else '0 views (rate pending)'
                 )
                 extra_txt = json.dumps(item['extra'],ensure_ascii=False,sort_keys=True) if item['extra'] else 'none'
+                obs_ist = study_timer.format_ist(item['observed_at'])
+                if item['is_noop']:
+                    change_line = (
+                        f"<b>Already recorded (no-op):</b> {item['views']} views · {item['saves']} saves "
+                        f"matches existing snapshot at {h(obs_ist)}. Current reel metrics stay "
+                        f"<b>{h(item['current_views'])} views · {h(item['current_saves'])} saves</b>."
+                    )
+                elif not item['updates_reel']:
+                    change_line = (
+                        f"Historical snapshot to record: <b>{item['views']} views · {item['saves']} saves</b> ({h(rate_label)})<br>"
+                        f"<b>Current reel metrics unchanged:</b> kept at latest observation "
+                        f"(<b>{h(item['current_views'])} views · {h(item['current_saves'])} saves</b> from {h(item['newest_observed_at'])})."
+                    )
+                else:
+                    change_line = (
+                        f"Views: {h(item['old_views'])} → <b>{item['views']}</b> · "
+                        f"Saves: {h(item['old_saves'])} → <b>{item['saves']}</b> · <b>{h(rate_label)}</b>"
+                    )
                 right += (
                     f"<article><b>{h(item['title'])}</b> · <span class=\"tag\">{h(item['post_id'])}</span>"
-                    f"<p><small>Observed: {h(item['observed_at'])}</small><br>"
-                    f"Views: {h(item['old_views'])} → <b>{item['views']}</b> · "
-                    f"Saves: {h(item['old_saves'])} → <b>{item['saves']}</b> · <b>{h(rate_label)}</b><br>"
+                    f"<p><small>Observed: {h(obs_ist)}</small><br>"
+                    f"{change_line}<br>"
                     f"<small>Preserved extra metrics: {h(extra_txt)}</small></p></article>"
                 )
+            btn_label = 'Acknowledge no-op' if new_count == 0 else 'Confirm and import'
             right += '<div class="row">'
-            right += form('analytics_import') + f'<input type="hidden" name="digest" value="{h(plan["digest"])}"><button>Confirm and import</button></form>'
+            right += form('analytics_import') + f'<input type="hidden" name="digest" value="{h(plan["digest"])}"><button>{btn_label}</button></form>'
             right += form('analytics_preview') + '<button name="cancel" value="1" class="alt">Cancel preview</button></form></div>'
         except ValueError as err:
-            right += f'<p>{h(err)}</p>'
+            right += f'<div class="notice error" role="alert"><p>{h(err)}</p></div>'
 
     recent = rows(db,'SELECT rm.*,w.title FROM reel_metrics rm JOIN work w ON w.id=rm.work_id ORDER BY rm.observed_at DESC,rm.id DESC LIMIT 10')
     if not recent and args.get('analytics_preview') != '1':
@@ -629,19 +696,25 @@ def analytics_section(db, args):
         rate = analytics.saves_per_1000(snap['views'],snap['saves'])
         rate_str = f'{rate:.1f} saves per 1,000 views' if rate is not None else '0 views (rate pending)'
         extra_str = json.dumps(snap['extra'],ensure_ascii=False,sort_keys=True) if snap['extra'] else ''
-        right += f"<article><div class=\"split\"><b>{h(snap['title'])}</b><span class=\"tag\">{h(snap['post_id'])}</span></div>"
-        right += f"<small>Observed {h(snap['observed_at'])} · {snap['views']} views · {snap['saves']} saves · <b>{h(rate_str)}</b></small>"
+        quarantined = analytics.is_future_observation(snap['observed_at'])
+        q_badge = ' <span class="tag warn">Quarantined · future timestamp</span>' if quarantined else ''
+        right += f"<article><div class=\"split\"><b>{h(snap['title'])}</b><span><span class=\"tag\">{h(snap['post_id'])}</span>{q_badge}</span></div>"
+        right += f"<small>Observed {h(study_timer.format_ist(snap['observed_at']))} · {snap['views']} views · {snap['saves']} saves · <b>{h(rate_str)}</b></small>"
         if extra_str:
             right += f"<br><small>Extra metrics: {h(extra_str)}</small>"
         right += '</article>'
     right += '</section>'
     return grid(left,right)
 
-def work(db, kind, ident, example, args=None):
+def work(db, kind, ident, example, args=None, form_data=None):
+    form_data = form_data or {}
     build = kind == 'build'
-    items = rows(db,'SELECT * FROM work WHERE kind=%s ORDER BY updated DESC,id DESC',(kind,))
+    raw_items = rows(db,'SELECT * FROM work WHERE kind=%s ORDER BY updated DESC,id DESC',(kind,))
+    items = raw_items if build else analytics.effective_work_items(raw_items,rows(db,'SELECT * FROM reel_metrics'))
     record = next((w for w in items if w['id']==ident),{})
-    if example:
+    if form_data.get('action') == kind:
+        record = {**record, **form_data}
+    elif example:
         if build:
             record = dict(title='Retry missed questions',brief='After a mock test, show only incorrect answers for that attempt. Keep the original score. Handle a perfect score with an empty state.',
                           next_step='Write a test with two wrong answers and one correct answer.')
@@ -668,19 +741,34 @@ def work(db, kind, ident, example, args=None):
     right += '</section><section><h2>'+('Feature log' if build else 'Reel log')+'</h2>'
     if not items:
         right += '<p>Your first saved entry and its AI prompt will appear here.</p>'
+    known_jobs = {r['id'] for r in rows(db,'SELECT id FROM jobs')}
     for w in sorted(items,key=lambda w:w['id']!=ident):
         right += f"""<article><div class="split"><span class="tag">{h(w['stage'])}</span>
         <a href="/{kind}?id={w['id']}">Edit</a></div><h3>{h(w['title'])}</h3>"""
         if not build and w.get('post_id'):
-            right += f'<small>Post ID: <b>{h(w["post_id"])}</b></small>'
+            q_note = ' · <span class="tag warn">Quarantined future/demo snapshot</span>' if w.get('quarantined_metrics') else ''
+            right += f'<small>Post ID: <b>{h(w["post_id"])}</b>{q_note}</small>'
         right += f"<p>{h(w['next_step']) or 'Choose a next action'}</p>"
+        ev_raw = (w.get('evidence') or '').strip()
+        linked_jid = w.get('source_job')
+        if not linked_jid and ev_raw:
+            m = re.search(r'(?:outbox/job-|Job #)(\d+)',ev_raw)
+            if m:
+                linked_jid = int(m.group(1))
+        if linked_jid and linked_jid not in known_jobs:
+            linked_jid = None
+        if ev_raw:
+            clean_ev = re.sub(r'Draft in outbox/job-(\d+)/draft\.txt\.',r'Accepted from Job #\1 draft.',ev_raw)
+            right += f'<p><small>{h(clean_ev)}</small></p>'
+        if linked_jid:
+            right += f'<p><a class="btn alt" href="/jobs?open={linked_jid}#job-{linked_jid}">Open draft (#{linked_jid})</a></p>'
         if not build and w['views'] != '':
             if int(w['views']) > 0 and w['saves'] != '':
-                right += f"<b>{1000*int(w['saves'])/int(w['views']):.1f} saves per 1,000 views</b>"
+                right += f"<b>{1000*int(w['saves'])/int(w['views']):.1f} saves per 1,000 views</b> <small>({h(w['views'])} views · {h(w['saves'])} saves)</small>"
             elif int(w['views']) == 0:
                 right += '<b>0 views logged · rate pending</b>'
         right += prompt_box(work_prompt(w)) + '</article>'
-    extra = git_section(args) if build else analytics_section(db,args)
+    extra = git_section(args) if build else analytics_section(db,args,form_data)
     return grid(left,right+'</section>') + extra
 
 def review(db,ident,args=None):
@@ -688,18 +776,36 @@ def review(db,ident,args=None):
     reports = rows(db,'SELECT * FROM reviews ORDER BY id DESC')
     old = next((r for r in reports if r['id']==ident),{})
     report = old.get('summary') or summary(db)
-    left = f'<section class="tinted"><h2>{"Saved review" if old else "Last seven days"}</h2><pre>{h(report)}</pre>'
     if old:
-        left += f'<p>{h(old["reflection"])}</p><a href="/review">Return to live summary</a>'
+        left = (
+            f'<section class="tinted"><h2>Saved review · Historical snapshot ({h(old["day"])})</h2>'
+            f'<small>Recorded on {h(old["day"])} — due-card counts and logs below reflect that date, not today\'s live queue.</small>'
+            f'<pre>{h(report)}</pre>'
+            f'<p>{h(old["reflection"])}</p><a href="/review">Return to live summary</a>'
+        )
+    else:
+        left = f'<section class="tinted"><h2>Last seven days (live · IST)</h2><pre>{h(report)}</pre>'
     left += prompt_box(coach_prompt(report,old.get('reflection',''))) + '</section>'
     if not old:
         left += '<section><h2>Sunday check-in</h2>'+form('reflection')
         left += field('reflection','What slowed you down? How much time do you have next week?',lines=4,needed=True)
         left += '<button>Save review</button></form></section>'
-    all_goals = rows(db,'SELECT * FROM goals ORDER BY done,id DESC')
-    open_count = sum(1 for g in all_goals if not g['done'])
-    right = '<section><h2>Weekly commitments</h2><p>Pick up to three outcomes. Check them off as you finish.</p>' + form('goal')
-    right += field('title','Outcome',needed=True,hint='Solve 5 SQL joins unaided') + '<button>Add commitment</button></form>'
+
+    all_goals = rows(db,'SELECT * FROM goals ORDER BY done,priority DESC,id ASC')
+    open_goals = [g for g in all_goals if not g['done']]
+    done_goals = [g for g in all_goals if g['done']]
+    active_goals = [g for g in open_goals if g.get('priority',1) == 1][:3]
+    active_ids = {g['id'] for g in active_goals}
+    backlog_goals = [g for g in open_goals if g['id'] not in active_ids]
+    open_count = len(open_goals)
+
+    right = (
+        f'<section><h2>Current weekly priorities ({len(active_goals)} of 3)</h2>'
+        f'<p>Focus on at most three outcomes this week. Extra open commitments stay safely in Backlog below.</p>'
+        + form('goal')
+        + field('title','Outcome',needed=True,hint='Solve 5 SQL joins unaided')
+        + '<button>Add commitment</button></form>'
+    )
     if open_count:
         right += '<div class="row" style="margin-top:12px">'
         if not _in_cloud():
@@ -707,19 +813,80 @@ def review(db,ident,args=None):
         right += '<a class="btn alt" href="/goals.ics">Download goals.ics</a></div>'
         if args.get('ics') == '1':
             right += f'<p><small>Saved {open_count} open commitment(s) to outbox/goals.ics with stable UIDs (safe to re-import without duplicates).</small></p>'
-    for g in all_goals:
-        right += f"""<article>{form('toggle',g['id'])}<div class="split">
-        <span class="{'done' if g['done'] else ''}">{h(g['title'])}</span>
-        <button class="alt">{'Reopen' if g['done'] else 'Done'}</button></div></form></article>"""
+    if not active_goals:
+        right += '<p><small>No active priority selected yet. Add an outcome above or promote one from Backlog.</small></p>'
+    for g in active_goals:
+        others = [o for o in open_goals if o['id'] != g['id']]
+        mk, matched = classify_goal_match(g['title'], others)
+        overlap_tag = f' <span class="tag warn">Overlaps "{h(matched["title"])}"</span>' if mk in ('exact','overlap') and matched else ''
+        right += (
+            f'<article><div class="split"><span>{h(g["title"])}{overlap_tag}</span>'
+            f'<div class="row">'
+            f'{form("goal_priority",g["id"])}<input type="hidden" name="mode" value="backlog"><button class="alt">Park in backlog</button></form>'
+            f'{form("toggle",g["id"])}<button>Done</button></form>'
+            f'</div></div></article>'
+        )
+    right += '</section>'
+
+    right += f'<section><h2>Backlog ({len(backlog_goals)} parked)</h2>'
+    if not backlog_goals:
+        right += '<small>Commitments beyond your top 3 park here automatically so your weekly plan stays focused.</small>'
+    for g in backlog_goals:
+        others = [o for o in open_goals if o['id'] != g['id']]
+        mk, matched = classify_goal_match(g['title'], others)
+        overlap_tag = f' <span class="tag warn">Overlaps "{h(matched["title"])}"</span>' if mk in ('exact','overlap') and matched else ''
+        promote_btn = (
+            f'{form("goal_priority",g["id"])}<input type="hidden" name="mode" value="promote"><button class="alt">Promote to top 3</button></form>'
+            if len(active_goals) < 3 else ''
+        )
+        right += (
+            f'<article><div class="split"><span>{h(g["title"])}{overlap_tag}</span>'
+            f'<div class="row">{promote_btn}{form("toggle",g["id"])}<button class="alt">Done</button></form></div></div></article>'
+        )
+    if done_goals:
+        right += '<hr style="border:none;border-top:1px solid var(--line);margin:16px 0"><small><b>Completed commitments</b></small>'
+        for g in done_goals[:8]:
+            right += (
+                f'<article>{form("toggle",g["id"])}<div class="split">'
+                f'<span class="done">{h(g["title"])}</span>'
+                f'<button class="alt">Reopen</button></div></form></article>'
+            )
     right += '</section><section><h2>Saved reviews</h2>'
     if not reports:
-        right += '<small>Save a check-in to keep a snapshot of your week.</small>'
+        right += '<small>Save a check-in to keep a dated historical snapshot of your week.</small>'
     for r in reports:
-        right += f"""<article><a href="/review?id={r['id']}">{r['day']} · {h(r['reflection'][:55])}</a></article>"""
+        right += f"""<article><a href="/review?id={r['id']}">{r['day']} (historical) · {h(r['reflection'][:55])}</a></article>"""
     return grid(left,right+'</section>')
 
-def render(db,page,args):
-    ident = int(args.get('id',0))
+def page_for_action(action):
+    if action == 'check':
+        return 'tasks'
+    if action in {'card','grade','quiz','quiz_attempt','timer_start','timer_pause','timer_resume','timer_stop','paper_start','paper_finish','paper_grade'}:
+        return 'study'
+    if action in {'build','select_repo','git_build'}:
+        return 'build'
+    if action in {'create','analytics_preview','analytics_import'}:
+        return 'create'
+    if action in {'goal','toggle','goal_priority','reflection','export_ics'}:
+        return 'review'
+    return 'jobs'
+
+def friendly_error(err, data=None):
+    msg = str(err).strip() if err else ''
+    field_labels = {
+        'topic':'Topic', 'question':'Question', 'answer':'Answer',
+        'title':'Title', 'brief':'Brief', 'reflection':'Reflection',
+        'source':'Source text', 'kind':'Workflow', 'repo_path':'Repository path',
+        'task':'Checklist task ID', 'stage':'Valid workflow stage',
+    }
+    if msg in field_labels:
+        return f'Required or invalid field: {field_labels[msg]}.'
+    return msg or 'Validation failed. Review your inputs and try again.'
+
+def render(db,page,args,error='',form_data=None):
+    args = args or {}
+    form_data = form_data or {}
+    ident = int(args.get('id',0) or form_data.get('id',0) or 0)
     example = 'example' in args and not ident
     heading,subtitle = {
         'jobs':('Automation queue','Review each draft before it enters your journal. Dismissed records stay in your private database.'),
@@ -731,7 +898,7 @@ def render(db,page,args):
     }[page]
     nav = ''.join(f'<a class="{"on" if k==page else ""}" href="/{k}">{v}</a>' for k,v in PAGES.items())
     if page == 'jobs':
-        body = ui.jobs(db,form,field,h)
+        body = ui.jobs(db,form,field,h,args=args,form_data=form_data)
     elif page == 'tasks':
         body = ui.checklist(db,form,h)
     elif page == 'study':
@@ -739,7 +906,11 @@ def render(db,page,args):
     elif page == 'review':
         body = review(db,ident,args)
     else:
-        body = work(db,page,ident,example,args)
+        body = work(db,page,ident,example,args,form_data=form_data)
+    banner = (
+        f'<section class="notice error" role="alert"><b>Submission not saved</b><p>{h(error)}</p></section>'
+        if error else ''
+    )
     auth_controls = ''
     if _in_cloud():
         tok = h(TOKEN_CTX.get())
@@ -754,8 +925,8 @@ def render(db,page,args):
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>{PAGES[page]} · Four Systems</title><style>{(BASE/'style.css').read_text()}</style>
-    <main><header><strong>Four Systems</strong><div class="row"><small>{date.today():%a, %d %b %Y} · Supabase Postgres</small>{auth_controls}</div></header>
-    <nav>{nav}</nav><h1>{heading}</h1><p>{subtitle}</p>{body}
+    <main><header><strong>Four Systems</strong><div class="row"><small>{study_timer.today_ist():%a, %d %b %Y} · IST · Supabase Postgres</small>{auth_controls}</div></header>
+    <nav>{nav}</nav><h1>{heading}</h1><p>{subtitle}</p>{banner}{body}
     <footer>Supabase Postgres · Queued data in enabled modules goes to the assigned AI service. Save edits before changing tabs.</footer></main>
     <script>
     for (const button of document.querySelectorAll('.copy')) {{
@@ -775,6 +946,23 @@ def render(db,page,args):
           clock.textContent = secs < 60 ? `<1 min (${{secs}}s)` : `${{Math.floor(secs / 60)}}m ${{secs % 60}}s`;
         }}, 1000);
       }}
+    }}
+    const jobSrc = document.getElementById('job-source');
+    const jobKind = document.getElementById('job-kind');
+    const jobNote = document.getElementById('job-limit-note');
+    if (jobSrc && jobKind && jobNote) {{
+      const updateLimit = () => {{
+        const totalMax = Number(jobNote.dataset.max || 24000);
+        const revCtx = Number(jobNote.dataset.reviewCtx || 0);
+        const effMax = jobKind.value === 'review' ? Math.max(1, totalMax - revCtx) : totalMax;
+        jobSrc.maxLength = effMax;
+        const left = Math.max(0, effMax - jobSrc.value.length);
+        document.getElementById('job-char-remaining').textContent = left.toLocaleString();
+        document.getElementById('job-char-max').textContent = effMax.toLocaleString();
+      }};
+      jobSrc.addEventListener('input', updateLimit);
+      jobKind.addEventListener('change', updateLimit);
+      updateLimit();
     }}
     </script></html>"""
 
@@ -837,8 +1025,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(413)
             pairs = parse_qsl(self.rfile.read(length).decode(),keep_blank_values=True)
             data = {k:v.strip() for k,v in pairs}
-            if any(k == 'files' for k,_ in pairs):
-                data['files'] = [v.strip() for k,v in pairs if k == 'files' and v.strip()]
+            for multi_key in ('files','goal_idx'):
+                if any(k == multi_key for k,_ in pairs):
+                    data[multi_key] = [v.strip() for k,v in pairs if k == multi_key and v.strip()]
             if data.get('token') != TOKEN:
                 return self.send_error(403,'Reload the page and try again')
             self.ensure_db()
@@ -848,8 +1037,21 @@ class Handler(BaseHTTPRequestHandler):
                 target = save(db,data)
         except psycopg.Error:
             return self.unavailable()
-        except (ValueError,KeyError):
-            return self.send_error(400,'Check required fields, job state, and the 24,000 character limit, then go back')
+        except (ValueError,KeyError) as err:
+            err_page = page_for_action(data.get('action','')) if 'data' in locals() and isinstance(data,dict) else 'jobs'
+            err_msg = friendly_error(err,data if 'data' in locals() else None)
+            try:
+                body = render(self.server.db,err_page,{},error=err_msg,form_data=data if 'data' in locals() else None).encode()
+            except Exception:
+                return self.send_error(400,err_msg)
+            self.send_response(400)
+            self.send_header('Content-Type','text/html; charset=utf-8')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('X-Frame-Options','DENY')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(303)
         self.send_header('Location',target)
         self.end_headers()

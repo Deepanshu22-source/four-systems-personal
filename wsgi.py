@@ -41,8 +41,9 @@ def _read_post(environ):
     raw = environ['wsgi.input'].read(length).decode('utf-8')
     pairs = parse_qsl(raw, keep_blank_values=True)
     data = {k: v.strip() for k, v in pairs}
-    if any(k == 'files' for k, _ in pairs):
-        data['files'] = [v.strip() for k, v in pairs if k == 'files' and v.strip()]
+    for multi_key in ('files', 'goal_idx'):
+        if any(k == multi_key for k, _ in pairs):
+            data[multi_key] = [v.strip() for k, v in pairs if k == multi_key and v.strip()]
     return data
 
 
@@ -191,21 +192,20 @@ def application(environ, start_response):
                 return _respond(start_response, '413 Content Too Large', b'Invalid payload', content_type='text/plain', secure=secure)
             if not hmac.compare_digest(form_data.get('token', ''), csrf):
                 return _respond(start_response, '403 Forbidden', b'Reload the page and try again', content_type='text/plain', secure=secure)
+            tok = core_app.TOKEN_CTX.set(csrf)
             cloud_tok = core_app.CLOUD_CTX.set(True)
             try:
                 with db.transaction():
                     db.execute('SELECT pg_advisory_xact_lock_shared(471933205)')
                     target = core_app.save(db, form_data)
-            except (ValueError, KeyError):
-                return _respond(
-                    start_response,
-                    '400 Bad Request',
-                    b'Check required fields, job state, and the 24,000 character limit, then go back',
-                    content_type='text/plain; charset=utf-8',
-                    secure=secure,
-                )
+            except (ValueError, KeyError) as err:
+                err_page = core_app.page_for_action(form_data.get('action', ''))
+                err_msg = core_app.friendly_error(err, form_data)
+                html_err = core_app.render(db, err_page, {}, error=err_msg, form_data=form_data).encode('utf-8')
+                return _respond(start_response, '400 Bad Request', html_err, secure=secure)
             finally:
                 core_app.CLOUD_CTX.reset(cloud_tok)
+                core_app.TOKEN_CTX.reset(tok)
             return _redirect(start_response, target, secure=secure)
 
         return _respond(start_response, '404 Not Found', b'Not found', content_type='text/plain', secure=secure)

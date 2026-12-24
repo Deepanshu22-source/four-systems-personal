@@ -43,7 +43,7 @@ def main():
     print('1. Checking Vercel CLI login...')
     who = subprocess.run(['npx', '--yes', 'vercel', 'whoami'], cwd=str(ROOT), capture_output=True, text=True)
     if who.returncode != 0:
-        print('Signing in to Vercel (choose your personal account deepanshu22025@gmail.com)...')
+        print('Signing in to Vercel...')
         run_vercel(['login'], check=True)
 
     print('\n2. Choose the passphrase you will use to sign in on your phone & browser:')

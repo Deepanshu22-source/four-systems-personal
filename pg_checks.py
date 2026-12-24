@@ -231,7 +231,7 @@ class AutomationTests(unittest.TestCase):
             'posts':[
                 {
                     'post_id':'reel-overfitting-01',
-                    'observed_at':'2026-12-26T18:00:00+05:30',
+                    'observed_at':'2026-12-24T18:00:00+05:30',
                     'views':2000,
                     'saves':12,
                     'watch_time_sec':14200,
@@ -240,7 +240,7 @@ class AutomationTests(unittest.TestCase):
                 },
                 {
                     'post_id':'reel-split-02',
-                    'observed_at':'2026-12-26T18:05:00+05:30',
+                    'observed_at':'2026-12-24T18:05:00+05:30',
                     'views':0,
                     'saves':0,
                     'window':'0h-check',
@@ -278,10 +278,18 @@ class AutomationTests(unittest.TestCase):
         self.assertIn('6.0 saves per 1,000 views',after_html)
         self.assertIn('0 views logged · rate pending',after_html)
 
-        # Step 3: Re-importing the same observation (even expressed in UTC Z) is rejected as a duplicate
-        dup_utc=json.dumps([{'post_id':'reel-overfitting-01','observed_at':'2026-12-26T12:30:00Z','views':2000,'saves':12}])
-        with self.assertRaises(ValueError):
+        # Step 3: Re-importing the exact same observation (even expressed in UTC Z) is an idempotent no-op, while a conflict raises ValueError
+        dup_utc=json.dumps([{'post_id':'reel-overfitting-01','observed_at':'2026-12-24T12:30:00Z','views':2000,'saves':12,'watch_time_sec':14200,'shares':19,'follows':5}])
+        with self.db.transaction():
             app.save(self.db,dict(action='analytics_preview',file_path='',json_text=dup_utc))
+        noop_digest=json.loads((self.path/'outbox/analytics-preview.json').read_text())['digest']
+        with self.db.transaction():
+            app.save(self.db,dict(action='analytics_import',digest=noop_digest))
+        self.assertEqual(self.one('SELECT count(*) FROM reel_metrics'),2)
+
+        conflict_utc=json.dumps([{'post_id':'reel-overfitting-01','observed_at':'2026-12-24T12:30:00Z','views':9999,'saves':12}])
+        with self.assertRaises(ValueError):
+            app.save(self.db,dict(action='analytics_preview',file_path='',json_text=conflict_utc))
 
     def test_study_timer_midnight_kolkata_and_weekly_summary(self):
         import study_timer
@@ -492,7 +500,7 @@ class AutomationTests(unittest.TestCase):
                 for child in shutil_rm.iterdir(): child.unlink()
                 shutil_rm.rmdir()
 
-            payload=json.dumps([{'post_id':'cloud-reel-1','observed_at':'2026-12-27T18:00:00+05:30','views':2000,'saves':12,'shares':9}])
+            payload=json.dumps([{'post_id':'cloud-reel-1','observed_at':'2026-12-24T18:00:00+05:30','views':2000,'saves':12,'shares':9}])
             st,hdr,_=call_wsgi('POST','/save',{'token':csrf,'action':'analytics_preview','json_text':payload},cookie=cookie_pair)
             self.assertTrue(st.startswith('303'))
             st,_,prev_html=call_wsgi('GET','/create',cookie=cookie_pair,query='analytics_preview=1')
@@ -508,3 +516,271 @@ class AutomationTests(unittest.TestCase):
             st,hdr,_=call_wsgi('GET','/study',cookie=cookie_pair)
             self.assertTrue(st.startswith('303'))
             self.assertEqual(hdr['Location'],'/login?next=/study')
+
+    def test_ist_business_date_boundary_and_timestamp_formatting(self):
+        import time as _time, study_timer
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        old_tz=os.environ.get('TZ')
+        os.environ['TZ']='UTC'
+        _time.tzset()
+        try:
+            with self.db.transaction():
+                # Card due on 2026-12-25 and a call recorded on 2026-12-25
+                self.db.execute(
+                    "INSERT INTO cards(topic,notes,question,answer,due) VALUES('DBMS','n','Q25?','A','2026-12-25')"
+                )
+                jid=engine.put(self.db,'study','Boundary',' Evidence note ')
+                self.db.execute("INSERT INTO calls(job,day,provider) VALUES(%s,'2026-12-25','agy')",(jid,))
+                sid=study_timer.start_session(self.db,'DBMS · Midnight Check','30',now='2026-12-24T18:10:00Z')
+                study_timer.stop_session(self.db,sid,now='2026-12-24T18:25:00Z')
+                # Force PostgreSQL session timezone to UTC (matching Supabase cloud connections)
+                self.db.execute("SET TIME ZONE 'UTC'")
+
+            # At 18:29 UTC on 24 Dec (= 23:59 IST on 24 Dec): header, summary, due list, and call counter must all say 24 Dec
+            with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-24T18:29:00Z')):
+                jobs_24=app.render(self.db,'jobs',{})
+                rev_24=app.render(self.db,'review',{})
+                study_24=app.render(self.db,'study',{})
+            self.assertIn('Thu, 24 Dec 2026',jobs_24)
+            self.assertIn('0 / 4',jobs_24)
+            self.assertIn('Week ending 2026-12-24',rev_24)
+            self.assertIn('Due for recall · 0',study_24)
+            # Study timer timestamps must render in IST (+05:30), never +00:00, while DB keeps timestamptz
+            self.assertNotIn('+00:00',study_24)
+            self.assertIn('2026-12-24 23:40:00 IST',study_24)
+
+            # One minute later at 18:30 UTC on 24 Dec (= 00:00 IST on 25 Dec): all 4 views advance together to 25 Dec
+            with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-24T18:30:00Z')):
+                jobs_25=app.render(self.db,'jobs',{})
+                rev_25=app.render(self.db,'review',{})
+                study_25=app.render(self.db,'study',{})
+            self.assertIn('Fri, 25 Dec 2026',jobs_25)
+            self.assertIn('1 / 4',jobs_25)
+            self.assertIn('Week ending 2026-12-25',rev_25)
+            self.assertIn('Due for recall · 1',study_25)
+        finally:
+            if old_tz is None: os.environ.pop('TZ',None)
+            else: os.environ['TZ']=old_tz
+            _time.tzset()
+
+    def test_reel_analytics_reverse_order_noop_future_and_inline_error_preservation(self):
+        from io import BytesIO
+        from urllib.parse import urlencode
+        import database, study_timer, web_auth, wsgi
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T14:00:00+05:30')):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='create',title='Overfitting Reel',brief='Brief',stage='Published',
+                    evidence='Posted',next_step='Log',post_id='reel-overfitting-01',views='',saves='',
+                ))
+                app.save(self.db,dict(
+                    action='create',title='Generalisation Reel',brief='Brief 2',stage='Published',
+                    evidence='Posted',next_step='Log',post_id='reel-generalisation-02',views='999',saves='77',
+                ))
+                gid=self.db.execute("SELECT id FROM work WHERE post_id='reel-generalisation-02'").fetchone()['id']
+                # Simulate a pre-existing future-dated sample observation from before the fix
+                self.db.execute(
+                    "INSERT INTO reel_metrics(work_id,post_id,observed_at,views,saves,extra,created) "
+                    "VALUES(%s,'reel-generalisation-02','2026-12-26T18:05:00+05:30',999,77,'{}'::jsonb,'2026-12-25')",
+                    (gid,),
+                )
+
+            pw='StrongOwnerPassphrase2026!'
+            pw_hash=web_auth.hash_password(pw)
+            class _NoCloseConn:
+                def __init__(self, inner): self._inner = inner
+                def __getattr__(self, k): return getattr(self._inner, k)
+                def close(self): pass
+
+            def call_wsgi(method, path, form_dict=None, cookie='', query=''):
+                raw_body=urlencode(form_dict or {},doseq=True).encode('utf-8') if form_dict is not None else b''
+                env={
+                    'REQUEST_METHOD':method,'PATH_INFO':path,'QUERY_STRING':query,
+                    'CONTENT_LENGTH':str(len(raw_body)),'HTTP_COOKIE':cookie,
+                    'HTTP_X_FORWARDED_FOR':'203.0.113.88','HTTP_X_FORWARDED_PROTO':'https',
+                    'wsgi.url_scheme':'https','wsgi.input':BytesIO(raw_body),
+                }
+                meta={}
+                def start_resp(status, headers):
+                    meta['status']=status; meta['headers']=dict(headers)
+                body=b''.join(wsgi.app(env,start_resp)).decode('utf-8')
+                return meta['status'], meta['headers'], body
+
+            env_vars={'FOUR_SYSTEMS_AUTH_HASH':pw_hash,'FOUR_SYSTEMS_CSRF_SECRET':'unit-test-csrf-secret','FOUR_SYSTEMS_CLOUD':'1'}
+            with patch.dict(os.environ,env_vars,clear=False), patch.object(database,'connect',side_effect=lambda:_NoCloseConn(self.db)):
+                _,hdr,_=call_wsgi('POST','/login',{'password':pw,'next':'/create'})
+                cookie=hdr['Set-Cookie'].split(';',1)[0]
+                csrf=web_auth.csrf_for_session(web_auth.token_sha256(cookie.split('=',1)[1]))
+
+                # 1. Pre-existing future-dated snapshot is quarantined from live weekly results
+                live_rep=app.summary(self.db)
+                self.assertNotIn('999',live_rep)
+                _, _, create_init=call_wsgi('GET','/create',cookie=cookie)
+                self.assertIn('Quarantined',create_init)
+
+                # 2. Import newest observation first (2000 views, 12 saves on 24 Dec)
+                newest=json.dumps([{'post_id':'reel-overfitting-01','observed_at':'2026-12-24T18:00:00+05:30','views':2000,'saves':12}])
+                st,_,_=call_wsgi('POST','/save',{'token':csrf,'action':'analytics_preview','json_text':newest},cookie=cookie)
+                self.assertTrue(st.startswith('303'))
+                dig1=self.db.execute("SELECT payload FROM web_state WHERE key='analytics_preview'").fetchone()['payload']['digest']
+                call_wsgi('POST','/save',{'token':csrf,'action':'analytics_import','digest':dig1},cookie=cookie)
+
+                # 3. Repeated identical import reaches preview cleanly as a no-op (no HTTP 400!)
+                st,_,_=call_wsgi('POST','/save',{'token':csrf,'action':'analytics_preview','json_text':newest},cookie=cookie)
+                self.assertTrue(st.startswith('303'))
+                _,_,noop_html=call_wsgi('GET','/create',cookie=cookie,query='analytics_preview=1')
+                self.assertIn('Already recorded (no-op)',noop_html)
+                self.assertIn('reel-overfitting-01',noop_html)
+
+                # 4. Reverse arrival order: previewing an OLDER snapshot (1000 views, 9 saves on 23 Dec) keeps current metrics at 2000 / 12
+                older=json.dumps([{'post_id':'reel-overfitting-01','observed_at':'2026-12-23T18:00:00+05:30','views':1000,'saves':9}])
+                st,_,_=call_wsgi('POST','/save',{'token':csrf,'action':'analytics_preview','json_text':older},cookie=cookie)
+                self.assertTrue(st.startswith('303'))
+                _,_,older_html=call_wsgi('GET','/create',cookie=cookie,query='analytics_preview=1')
+                self.assertNotIn('2000 → <b>1000</b>',older_html)
+                self.assertIn('Current reel metrics unchanged',older_html)
+                self.assertIn('2000 views · 12 saves',older_html)
+                dig2=self.db.execute("SELECT payload FROM web_state WHERE key='analytics_preview'").fetchone()['payload']['digest']
+                call_wsgi('POST','/save',{'token':csrf,'action':'analytics_import','digest':dig2},cookie=cookie)
+                stored_reel=self.db.execute("SELECT views,saves FROM work WHERE post_id='reel-overfitting-01'").fetchone()
+                self.assertEqual(stored_reel,{'views':'2000','saves':'12'})
+                self.assertEqual(self.one("SELECT count(*) FROM reel_metrics WHERE post_id='reel-overfitting-01'"),2)
+
+                # 5. Future-dated observation (27 Dec) fails with inline HTML message naming post & timestamp and retains user JSON
+                future_raw=json.dumps([{'post_id':'reel-overfitting-01','observed_at':'2026-12-27T18:00:00+05:30','views':3000,'saves':20,'marker':'RETAIN_MY_JSON_42'}])
+                st,_,err_html=call_wsgi('POST','/save',{'token':csrf,'action':'analytics_preview','json_text':future_raw},cookie=cookie)
+                self.assertTrue(st.startswith('400'))
+                self.assertIn('Future observation rejected for reel-overfitting-01',err_html)
+                self.assertIn('2026-12-27T18:00:00+05:30',err_html)
+                self.assertIn('RETAIN_MY_JSON_42',err_html)
+                self.assertNotIn('24,000 character limit',err_html)
+
+    def test_provider_route_conflict_worker_heartbeat_and_validation_vs_calls(self):
+        import study_timer
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        # 1. Queue a Build job while configured for 'codex', then switch worker route to 'agy'
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            enable=['study','build','create','review'],
+            daily_limit=4,
+            route={'study':'agy','build':'codex','create':'agy','review':'codex'},
+        )))
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T10:00:00+05:30')):
+            with self.db.transaction():
+                jid=engine.queue(self.db,'build',(SOURCE/'examples/build.txt').read_text())
+
+            # Change worker config to all-'agy'
+            (self.path/'settings.json').write_text(json.dumps(dict(
+                enable=['study','build','create','review'],
+                daily_limit=4,
+                route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+            )))
+            invoked=[]
+            def fake_gen(prov, prompt):
+                invoked.append(prov)
+                return contracts.example('build')
+
+            # Running step once MUST hold the conflicting job without invoking 'agy' or overwriting requested_provider
+            engine.step(self.db,fake_gen)
+            self.assertEqual(invoked,[])
+            self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+            held=self.db.execute('SELECT state,provider,requested_provider,executed_provider,detail FROM jobs WHERE id=%s',(jid,)).fetchone()
+            self.assertEqual(held['state'],'Paused')
+            self.assertEqual(held['requested_provider'],'codex')
+            self.assertEqual(held['executed_provider'],'')
+            self.assertIn('Route conflict',held['detail'])
+
+            jobs_conflict_html=app.render(self.db,'jobs',{})
+            self.assertIn('Approve switch to agy',jobs_conflict_html)
+
+            # Explicit user approval allows execution on 'agy' while preserving BOTH route fields
+            with self.db.transaction():
+                app.save(self.db,dict(action='approve_route',id=str(jid)))
+            engine.step(self.db,fake_gen)
+            self.assertEqual(invoked,['agy'])
+            self.assertEqual(self.one('SELECT count(*) FROM calls'),1)
+            done_job=self.db.execute('SELECT state,requested_provider,executed_provider FROM jobs WHERE id=%s',(jid,)).fetchone()
+            self.assertEqual(done_job,{'state':'Draft','requested_provider':'codex','executed_provider':'agy'})
+
+            # 2. Local validation failure (secret pattern) must NOT count in calls or invoke provider
+            with self.db.transaction():
+                bad_id=engine.queue(self.db,'build','Review config: api_key = secret_token_12345')
+            engine.step(self.db,lambda *_: self.fail('Provider must not run on local validation hold'))
+            self.assertEqual(self.one('SELECT count(*) FROM calls'),1)
+            self.assertEqual(self.one('SELECT count(*) FROM validation_holds'),1)
+            bad_row=self.db.execute('SELECT state,executed_provider FROM jobs WHERE id=%s',(bad_id,)).fetchone()
+            self.assertEqual(bad_row,{'state':'Paused','executed_provider':''})
+
+        # 3. Cloud view reflects synced Mac worker routes/version when fresh, and warns when worker heartbeat is stale
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T10:05:00+05:30')):
+                fresh_cloud_html=app.render(self.db,'jobs',{})
+            self.assertIn('Build · agy',fresh_cloud_html)
+            self.assertIn('1 / 4 provider invocations today (IST)',fresh_cloud_html)
+            self.assertIn('1 local validation hold',fresh_cloud_html)
+            self.assertIn('Mac worker active',fresh_cloud_html)
+
+            with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T10:45:00+05:30')):
+                stale_cloud_html=app.render(self.db,'jobs',{})
+            self.assertIn('Mac worker offline or delayed',stale_cloud_html)
+
+    def test_weekly_priority_dedupe_backlog_draft_links_and_job_char_counter(self):
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        # 1. Pre-populate an existing open commitment that matches the review draft's recommendation + 2 other active goals
+        sample_review=contracts.example('review')
+        matching_goal=sample_review['goals'][0]
+        with self.db.transaction():
+            app.save(self.db,dict(action='goal',title=matching_goal))
+            app.save(self.db,dict(action='goal',title='Solve 5 DBMS B+ tree split exercises'))
+            app.save(self.db,dict(action='goal',title='Record 30s overfitting Hinglish hook'))
+
+        # Queue and generate a Build draft and a Review draft with 3 recommended goals (1 duplicate + 2 new)
+        multi_review=dict(sample_review,goals=[
+            matching_goal,
+            'DBMS B+ tree split exercises and indexing drill',
+            'Ship practice paper timer edge-case test',
+        ])
+        build_id=self.put('build')
+        rev_id=self.put('review')
+        self.config(limit=4,enabled=True)
+        answers=iter([contracts.example('build'),multi_review])
+        engine.step(self.db,lambda *_:next(answers))
+
+        # 2. Jobs page renders visible 24,000 character limit, review context consumption, and goal merge preview
+        jobs_html=app.render(self.db,'jobs',{})
+        self.assertIn('maxlength="24000"',jobs_html)
+        self.assertIn('characters remaining',jobs_html)
+        self.assertIn('Review prepends',jobs_html)
+        self.assertIn('Preview commitments before accepting',jobs_html)
+        self.assertIn('Already open',jobs_html)
+        self.assertIn('Overlaps',jobs_html)
+
+        # 3. Accepting both jobs must NOT duplicate matching_goal, and excess open commitments (>3) go to Backlog
+        with self.db.transaction():
+            engine.decide(self.db,build_id,'accept')
+            engine.decide(self.db,rev_id,'accept')
+
+        matching_rows=self.db.execute("SELECT count(*) AS count FROM goals WHERE done=0 AND lower(title)=lower(%s)",(matching_goal,)).fetchone()['count']
+        self.assertEqual(matching_rows,1)
+        active_top3=self.one("SELECT count(*) FROM goals WHERE done=0 AND priority=1")
+        backlog_cnt=self.one("SELECT count(*) FROM goals WHERE done=0 AND priority=0")
+        self.assertLessEqual(active_top3,3)
+        self.assertGreaterEqual(backlog_cnt,1)
+
+        # 4. Review view separates Current weekly priorities (max 3) from Backlog, and dates historical snapshots
+        rev_live_html=app.render(self.db,'review',{})
+        self.assertIn('Current weekly priorities',rev_live_html)
+        self.assertIn('Backlog',rev_live_html)
+        saved_rev_id=self.db.execute('SELECT id FROM reviews ORDER BY id DESC LIMIT 1').fetchone()['id']
+        rev_old_html=app.render(self.db,'review',{'id':str(saved_rev_id)})
+        self.assertIn('Historical snapshot',rev_old_html)
+
+        # 5. Build links accepted feature directly to authenticated job draft (including legacy outbox/job-N text!)
+        build_html=app.render(self.db,'build',{})
+        self.assertIn(f'/jobs?open={build_id}#job-{build_id}',build_html)
+        self.assertIn(f'Open draft (#{build_id})',build_html)
+        opened_jobs_html=app.render(self.db,'jobs',{'open':str(build_id)})
+        self.assertIn('<details open><summary>Read draft</summary>',opened_jobs_html)

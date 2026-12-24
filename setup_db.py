@@ -30,6 +30,7 @@ def migrate(admin):
         '004_study_timer.sql':'four_systems.study_sessions',
         '005_practice_papers.sql':'four_systems.practice_papers',
         '006_web_auth.sql':'four_systems.web_sessions',
+        '007_audit_hardening.sql':'four_systems.validation_holds',
     }
     applied=[]
     with psycopg.connect(**admin) as db:

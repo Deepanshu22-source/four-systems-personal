@@ -1,11 +1,13 @@
 """H09: Offline local JSON reel analytics parser, preview planner, and rate helper."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib, json, re
 from pathlib import Path
+import study_timer
 
 POST_ID_RE = re.compile(r'^[A-Za-z0-9._:/-]{1,120}$')
 KNOWN_FIELDS = {'post_id', 'observed_at', 'views', 'saves'}
 FORBIDDEN_HOME_DIRS = ('.config', '.ssh', '.aws', '.gnupg', '.gemini')
+MAX_CLOCK_SKEW = timedelta(minutes=10)
 
 
 def validate_post_id(raw, allow_empty=False):
@@ -43,16 +45,67 @@ def _parse_int(value, name):
 
 
 def parse_observed_at(value):
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=study_timer.IST)
+        utc_instant = dt.astimezone(timezone.utc).isoformat(timespec='microseconds')
+        return dt, dt.astimezone(study_timer.IST).isoformat(timespec='seconds'), utc_instant
     if not isinstance(value, str) or ':' not in value or len(value.strip()) < 13:
-        raise ValueError('observed_at must be an ISO-8601 date and time (e.g. 2026-12-26T18:00:00+05:30).')
+        raise ValueError('observed_at must be an ISO-8601 date and time (e.g. 2026-12-24T18:00:00+05:30).')
     raw = value.strip()
     if raw.endswith(('Z', 'z')):
         raw = raw[:-1] + '+00:00'
     dt = datetime.fromisoformat(raw)
     if dt.tzinfo is None:
-        dt = dt.astimezone()
+        dt = dt.replace(tzinfo=study_timer.IST)
     utc_instant = dt.astimezone(timezone.utc).isoformat(timespec='microseconds')
     return dt, dt.isoformat(timespec='seconds'), utc_instant
+
+
+def is_future_observation(observed_at, now=None):
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    dt, _, _ = parse_observed_at(observed_at)
+    return dt > ref_now + MAX_CLOCK_SKEW
+
+
+def effective_work_items(work_rows, snapshots, now=None):
+    """Tie each reel's displayed/weekly metrics to its newest verified non-future snapshot."""
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    cutoff = ref_now + MAX_CLOCK_SKEW
+    by_work = {}
+    by_post = {}
+    for snap in snapshots or ():
+        dt, _, _ = parse_observed_at(snap['observed_at'])
+        entry = (dt, snap)
+        if snap.get('work_id') is not None:
+            by_work.setdefault(snap['work_id'], []).append(entry)
+        if snap.get('post_id'):
+            by_post.setdefault(snap['post_id'], []).append(entry)
+
+    resolved = []
+    for w in work_rows or ():
+        item = dict(w)
+        if item.get('kind') != 'create':
+            resolved.append(item)
+            continue
+        snaps = by_work.get(item.get('id')) or by_post.get(item.get('post_id') or '') or []
+        if not snaps:
+            item['quarantined_metrics'] = False
+            resolved.append(item)
+            continue
+        valid = [(dt, s) for dt, s in snaps if dt <= cutoff]
+        quarantined = [(dt, s) for dt, s in snaps if dt > cutoff]
+        if valid:
+            _, newest = max(valid, key=lambda pair: (pair[0], int(pair[1].get('id') or 0)))
+            item['views'] = str(newest['views'])
+            item['saves'] = str(newest['saves'])
+            item['quarantined_metrics'] = bool(quarantined)
+        else:
+            # All recorded snapshots for this reel are future-dated/unverified sample rows: quarantine them.
+            item['views'] = ''
+            item['saves'] = ''
+            item['quarantined_metrics'] = True
+        resolved.append(item)
+    return resolved
 
 
 def load_export_text(json_text='', file_path=''):
@@ -124,54 +177,119 @@ def parse_export(raw_text):
     return parsed
 
 
-def plan_import(raw_text, reels, existing_snapshots):
+def plan_import(raw_text, reels, existing_snapshots, now=None):
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    cutoff = ref_now + MAX_CLOCK_SKEW
     records = parse_export(raw_text)
     by_post = {r['post_id']: r for r in reels if r.get('kind') == 'create' and r.get('post_id')}
 
-    existing_keys = set()
+    existing_by_key = {}
     latest_existing = {}
-    for snap in existing_snapshots:
+    for snap in existing_snapshots or ():
         pid = snap['post_id']
-        dt, _, ukey = parse_observed_at(str(snap['observed_at']))
-        existing_keys.add((pid, ukey))
-        if pid not in latest_existing or dt > latest_existing[pid]:
-            latest_existing[pid] = dt
+        dt, _, ukey = parse_observed_at(snap['observed_at'])
+        existing_by_key[(pid, ukey)] = snap
+        if dt <= cutoff:
+            if pid not in latest_existing or dt > latest_existing[pid]['dt']:
+                latest_existing[pid] = dict(
+                    dt=dt,
+                    observed_at=snap['observed_at'],
+                    views=snap.get('views'),
+                    saves=snap.get('saves'),
+                )
 
     batch_keys = set()
-    items = []
-    latest_in_batch = {}
+    latest_new_in_batch = {}
     for rec in records:
         pid = rec['post_id']
         if pid not in by_post:
-            raise ValueError(f'Unknown post_id "{pid}". Assign this Stable post ID to a reel in Create first.')
+            raise ValueError(
+                f'Unknown post_id "{pid}" (observed at {rec["observed_at"]}). Assign this Stable post ID to a reel in Create first.'
+            )
+        if rec['dt'] > cutoff:
+            raise ValueError(
+                f'Future observation rejected for {pid} at {rec["observed_at"]} '
+                f'(exceeds 10-minute clock tolerance past {study_timer.format_ist(ref_now)}).'
+            )
         key = (pid, rec['utc_key'])
-        if key in batch_keys or key in existing_keys:
-            raise ValueError(f'Duplicate observation rejected for {pid} at {rec["observed_at"]}.')
+        if key in batch_keys:
+            raise ValueError(f'Duplicate observation in submitted JSON for {pid} at {rec["observed_at"]}.')
         batch_keys.add(key)
-        if pid not in latest_in_batch or rec['dt'] >= latest_in_batch[pid]['dt']:
-            latest_in_batch[pid] = rec
 
+        prev = existing_by_key.get(key)
+        if prev is not None:
+            same_metrics = (
+                'views' in prev and 'saves' in prev
+                and int(prev['views']) == rec['views']
+                and int(prev['saves']) == rec['saves']
+                and (prev.get('extra') or {}) == rec['extra']
+            )
+            if not same_metrics:
+                raise ValueError(
+                    f'Conflicting observation rejected for {pid} at {rec["observed_at"]} '
+                    f'(timestamp {study_timer.format_ist(prev["observed_at"])} already exists with different metrics).'
+                )
+            rec['_is_noop'] = True
+        else:
+            rec['_is_noop'] = False
+            if pid not in latest_new_in_batch or rec['dt'] >= latest_new_in_batch[pid]['dt']:
+                latest_new_in_batch[pid] = rec
+
+    items = []
     for rec in records:
         pid = rec['post_id']
         reel = by_post[pid]
-        prior_dt = latest_existing.get(pid)
-        is_newest = (latest_in_batch[pid] is rec) and (prior_dt is None or rec['dt'] >= prior_dt)
+        prior = latest_existing.get(pid)
+        if prior and prior['views'] is not None and prior['saves'] is not None:
+            base_views, base_saves = str(prior['views']), str(prior['saves'])
+        else:
+            base_views = reel.get('views', '') or 'unlogged'
+            base_saves = reel.get('saves', '') or 'unlogged'
+
+        is_noop = rec['_is_noop']
+        new_winner = latest_new_in_batch.get(pid)
+        is_newest = (not is_noop) and (new_winner is rec) and (prior is None or rec['dt'] > prior['dt'])
+
+        if new_winner is not None and (prior is None or new_winner['dt'] > prior['dt']):
+            proj_views, proj_saves = str(new_winner['views']), str(new_winner['saves'])
+            newest_ts = new_winner['observed_at']
+        elif prior is not None and prior['views'] is not None:
+            proj_views, proj_saves = str(prior['views']), str(prior['saves'])
+            newest_ts = prior['observed_at']
+        else:
+            proj_views, proj_saves = base_views, base_saves
+            newest_ts = rec['observed_at']
+
         items.append(dict(
             work_id=reel['id'],
             title=reel['title'],
             post_id=pid,
             observed_at=rec['observed_at'],
-            old_views=reel.get('views', '') or 'unlogged',
-            old_saves=reel.get('saves', '') or 'unlogged',
+            old_views=base_views,
+            old_saves=base_saves,
+            current_views=proj_views,
+            current_saves=proj_saves,
+            newest_observed_at=study_timer.format_ist(newest_ts),
             views=rec['views'],
             saves=rec['saves'],
             rate_per_1000=rec['rate_per_1000'],
             extra=rec['extra'],
+            is_noop=is_noop,
             updates_reel=is_newest,
         ))
 
     canonical = json.dumps(
-        [dict(post_id=i['post_id'], observed_at=i['observed_at'], views=i['views'], saves=i['saves'], extra=i['extra']) for i in items],
+        [
+            dict(
+                post_id=i['post_id'],
+                observed_at=i['observed_at'],
+                views=i['views'],
+                saves=i['saves'],
+                extra=i['extra'],
+                is_noop=i['is_noop'],
+            )
+            for i in items
+        ],
         sort_keys=True,
         ensure_ascii=False,
     )

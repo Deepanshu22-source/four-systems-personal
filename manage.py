@@ -63,6 +63,12 @@ def main():
             if args.antigravity_only: cfg['route']={k:'agy' for k in engine.rules}
             cfg.update(enable=args.values,daily_limit=args.limit,weekly=args.weekly,render=args.video)
         engine.save_settings(cfg)
+        try:
+            with app.connect() as db:
+                with db.transaction():
+                    engine.record_worker_heartbeat(db,cfg)
+        except (Exception,SystemExit):
+            pass
         print(cfg)
         return
     db=app.connect()

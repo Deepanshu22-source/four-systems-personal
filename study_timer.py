@@ -10,6 +10,16 @@ def now_ist():
     return datetime.now(IST)
 
 
+def today_ist():
+    return now_ist().date()
+
+
+def format_ist(value):
+    if value is None or str(value).strip() == '':
+        return ''
+    return parse_ts(value).strftime('%Y-%m-%d %H:%M:%S IST')
+
+
 def parse_ts(value):
     if isinstance(value, datetime):
         dt = value

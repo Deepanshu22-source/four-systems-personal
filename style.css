@@ -27,6 +27,10 @@ small,footer{color:var(--grey);font-size:13px}
 footer{margin-top:22px}
 article{border-top:1px solid var(--line);margin:13px 0 0;padding-top:15px}
 .tinted{background:#e4efe9;border:1px solid #d2e5db}
+.notice{background:#eef5f2;border:1px solid #b8d3c6;padding:14px 18px;border-radius:12px;margin:14px 0}
+.notice.error{background:#fdf1ee;border-color:#e3b3a6;color:#6e2414}
+.notice.error p{color:#6e2414;margin:4px 0 0}
+.warn{background:#fbf0dc;color:#7a4b0b}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:15px/1.65 inherit;font-family:inherit;font-size:15px;line-height:1.65}
 summary{cursor:pointer;color:var(--green);font-weight:600;margin:13px 0}
 .answer{border-left:3px solid #cf873f;padding:0 0 0 14px;white-space:pre-wrap}
