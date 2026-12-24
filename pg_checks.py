@@ -1,0 +1,510 @@
+import unittest, tempfile, datetime, json, os, subprocess
+from pathlib import Path
+from unittest.mock import patch
+import engine,app,providers,contracts
+
+SOURCE=engine.BASE
+# Only run via local_tests.py against a new temporary PostgreSQL cluster.
+PARAMS=None
+class AutomationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.path=Path(self.temp.name)
+        engine.BASE=app.BASE=self.path
+        if not PARAMS or PARAMS['host']!='127.0.0.1':
+            raise RuntimeError('Requires disposable loopback test fixture')
+        import database
+        self.db=database.session(PARAMS)
+        self.tx=self.db.transaction()
+        self.tx.__enter__()
+        engine.init(self.db)
+        self.config()
+    def tearDown(self):
+        self.tx.__exit__(RuntimeError,RuntimeError(),None)
+        self.db.close()
+        engine.BASE=app.BASE=SOURCE
+        self.temp.cleanup()
+    def config(self,limit=4,enabled=True):
+        cfg=dict(enable=list(engine.rules) if enabled else [],daily_limit=limit)
+        (self.path/'settings.json').write_text(json.dumps(cfg))
+    def put(self,k):
+        with self.db.transaction():
+            return engine.queue(self.db,k,(SOURCE/'examples'/(k+'.txt')).read_text())
+    def one(self,q):
+        return self.db.execute(q).fetchone()['count']
+    def test_offline_then_import_all(self):
+        self.config(enabled=False)
+        ids=[self.put(k) for k in engine.rules]
+        self.assertEqual(engine.step(self.db,lambda *_: self.fail()),0)
+        self.config()
+        responses=iter(map(contracts.example,engine.rules))
+        self.assertEqual(engine.step(self.db,lambda *_:next(responses)),4)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE state='Draft'"),4)
+        self.assertEqual(self.one("SELECT count(*) FROM cards"),0)
+        with self.db.transaction():
+            for i in ids: engine.decide(self.db,i,'accept')
+        self.assertEqual(self.one('SELECT count(*) FROM cards'),3)
+        self.assertEqual(self.one('SELECT count(*) FROM work'),2)
+        self.assertEqual(self.one('SELECT count(*) FROM goals'),1)
+        self.assertTrue((self.path/f'outbox/job-{ids[2]}/subtitles.srt').exists())
+        with self.assertRaises(ValueError): engine.decide(self.db,ids[0],'accept')
+    def test_limit_and_dedupe(self):
+        self.config(1)
+        self.assertEqual(self.put('study'),self.put('study'))
+        self.put('build')
+        engine.step(self.db,lambda *_:contracts.example('study'))
+        engine.step(self.db,lambda *_:self.fail())
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE state='Queued'"),1)
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),1)
+    def test_bad_quote_blocks_provider_until_retry(self):
+        i=self.put('study')
+        self.put('create')
+        wrong=contracts.example('study')
+        wrong['cards'][0]['quote']='A quote not in my notes'
+        engine.step(self.db,lambda *_:wrong)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE state='Paused'"),1)
+        self.assertEqual(engine.step(self.db,lambda *_:self.fail()),1)
+        with self.db.transaction(): engine.decide(self.db,i,'retry')
+        results=iter([contracts.example('study'),contracts.example('create')])
+        engine.step(self.db,lambda *_:next(results))
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE state='Draft'"),2)
+    def test_sunday_scheduling(self):
+        cfg=dict(weekly=True,enable=['review'])
+        with self.db.transaction():
+            for day in ['2026-12-27 17:59','2026-12-27 18:01','2026-12-28 09:00']:
+                engine.routine(self.db,datetime.datetime.fromisoformat(day),cfg)
+        self.assertEqual(self.one('SELECT count(*) FROM jobs'),1)
+    def test_input_scan(self):
+        f=self.path/'inbox/build/test.txt'
+        f.write_text('Only data')
+        os.utime(f,(1,1))
+        with self.db.transaction():
+            engine.scan(self.db)
+            engine.scan(self.db)
+        self.assertEqual(self.one('SELECT count(*) FROM jobs'),1)
+    def test_mixed_credential_guard(self):
+        with patch.object(providers,'call',return_value=subprocess.CompletedProcess([],0,'Logged in using API key','')):
+            with self.assertRaises(ValueError): providers.status('codex',self.path)
+    def test_provider_formats(self):
+        expect=contracts.example('build')
+        payload=json.dumps(expect)
+        def mock(args,*others,**kwargs):
+            if 'login' in args: output='Logged in using ChatGPT'
+            elif args[0]=='agy': output=json.dumps(dict(status='SUCCESS',response=payload))
+            else: output=payload
+            return subprocess.CompletedProcess(args,0,output,'')
+        with patch.object(providers,'call',side_effect=mock):
+            for provider in ['agy','codex']:
+                self.assertEqual(providers.generate(provider,'my test'),expect)
+    def test_practice_separates_answers(self):
+        with self.db.transaction():
+            app.save(self.db,dict(action='card',topic='DBMS',question='My question',answer='Hidden answer',notes=''))
+            engine.routine(self.db,datetime.datetime(2026,12,27,18,5),engine.DEFAULT)
+        folder=self.path/'outbox/practice-2026-12-27'
+        self.assertNotIn('Hidden answer',(folder/'questions.txt').read_text())
+        self.assertIn('Hidden answer',(folder/'answers.txt').read_text())
+
+    def test_mcq_quiz_hides_answer_until_submission_and_preserves_cards(self):
+        import psycopg
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        with self.db.transaction():
+            app.save(self.db,dict(action='card',topic='DBMS · Keys',question='What is a superkey?',answer='Unique tuple identifier',notes='Lecture 2'))
+            card_id=self.db.execute('SELECT id FROM cards').fetchone()['id']
+            self.db.execute("UPDATE cards SET due='2026-12-30',streak=2 WHERE id=%s",(card_id,))
+            quiz_data=dict(
+                action='quiz',
+                topic='DBMS · Transactions',
+                question='Which ACID property guarantees committed changes survive a crash?',
+                choice_a='Atomicity',
+                choice_b='Consistency',
+                choice_c='Isolation',
+                choice_d='Durability',
+                correct_option='D',
+                explanation='SECRET_EXPLANATION_WAL_DURABILITY',
+            )
+            app.save(self.db,quiz_data)
+            for bad in ('', 'AD', 'E'):
+                with self.assertRaises(ValueError):
+                    app.save(self.db,{**quiz_data,'correct_option':bad})
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                with self.db.transaction():
+                    self.db.execute(
+                        "INSERT INTO quizzes(topic,question,choice_a,choice_b,choice_c,choice_d,correct_option,created) "
+                        "VALUES('DBMS','Q?','a','b','c','d','AB','2026-12-24')"
+                    )
+        quiz_id=self.db.execute('SELECT id FROM quizzes').fetchone()['id']
+        before_html=app.render(self.db,'study',{})
+        self.assertNotIn('SECRET_EXPLANATION_WAL_DURABILITY',before_html)
+        self.assertNotIn('Correct answer: Option D',before_html)
+
+        with self.db.transaction():
+            target_wrong=app.save(self.db,dict(action='quiz_attempt',id=str(quiz_id),chosen_option='A'))
+            target_right=app.save(self.db,dict(action='quiz_attempt',id=str(quiz_id),chosen_option='D'))
+        wrong_id=target_wrong.split('attempt=')[1].split('#')[0]
+        right_id=target_right.split('attempt=')[1].split('#')[0]
+
+        after_wrong_html=app.render(self.db,'study',{'attempt':wrong_id})
+        self.assertIn('Incorrect — you chose A. Correct answer: Option D (Durability).',after_wrong_html)
+        self.assertIn('SECRET_EXPLANATION_WAL_DURABILITY',after_wrong_html)
+
+        after_right_html=app.render(self.db,'study',{'attempt':right_id})
+        self.assertIn('Correct — Option D (Durability).',after_right_html)
+        self.assertIn('Attempts: 1/2 correct',after_right_html)
+
+        # Revisiting /study without an active attempt parameter keeps the answer hidden again.
+        revisit_html=app.render(self.db,'study',{})
+        self.assertNotIn('SECRET_EXPLANATION_WAL_DURABILITY',revisit_html)
+        self.assertNotIn('Correct answer: Option D',revisit_html)
+
+        # Verify existing recall card and revision date were preserved untouched.
+        preserved=self.db.execute('SELECT due,streak FROM cards WHERE id=%s',(card_id,)).fetchone()
+        self.assertEqual(preserved,{'due':'2026-12-30','streak':2})
+
+    def test_git_summary_requires_excerpt_selection_before_queueing(self):
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        repo=self.path/'demo_exam_repo'
+        repo.mkdir()
+        subprocess.run(['git','-C',str(repo),'init','-b','main'],check=True,capture_output=True)
+        subprocess.run(['git','-C',str(repo),'config','user.email','dev@example.com'],check=True)
+        subprocess.run(['git','-C',str(repo),'config','user.name','Dev'],check=True)
+        (repo/'retry.py').write_text('def missed(rows):\n    return [r for r in rows if not r.get("correct")]\n')
+        subprocess.run(['git','-C',str(repo),'add','retry.py'],check=True)
+        subprocess.run(['git','-C',str(repo),'commit','-m','Initial'],check=True,capture_output=True)
+
+        # Modify retry.py, add helpers.py, and create excluded .env + settings.json
+        (repo/'retry.py').write_text('def missed(rows):\n    UNIQUE_DIFF_MARKER = False\n    return [r for r in rows if r.get("correct") is UNIQUE_DIFF_MARKER]\n')
+        (repo/'helpers.py').write_text('def total(rows):\n    return len(rows)\n')
+        (repo/'.env').write_text('SUPABASE_PASS=never_include_me\n')
+        (repo/'settings.json').write_text('{"private":true}\n')
+
+        with self.db.transaction():
+            app.save(self.db,dict(action='select_repo',repo_path=str(repo)))
+
+        # Step 1: /build shows filenames and change counts first, without diff bodies or excluded file secrets.
+        summary_html=app.render(self.db,'build',{})
+        self.assertIn('retry.py',summary_html)
+        self.assertIn('+2 / -1',summary_html)
+        self.assertIn('helpers.py',summary_html)
+        self.assertIn('Excluded 2 private/generated file(s)',summary_html)
+        self.assertNotIn('UNIQUE_DIFF_MARKER',summary_html)
+        self.assertNotIn('never_include_me',summary_html)
+
+        # Step 2: Queueing without selecting any excerpts must fail.
+        with self.assertRaises(ValueError):
+            app.save(self.db,dict(action='git_build',mode='queue',brief='Review missed()',files=[]))
+
+        # Step 3: Selecting retry.py explicitly queues one Build job with only retry.py's excerpt.
+        with self.db.transaction():
+            target=app.save(self.db,dict(
+                action='git_build',
+                mode='queue',
+                brief='Ensure skipped None questions are excluded from missed retry.',
+                files=['retry.py'],
+            ))
+        self.assertEqual(target,'/jobs')
+        job=self.db.execute("SELECT kind,source,state FROM jobs WHERE kind='build'").fetchone()
+        self.assertEqual(job['state'],'Queued')
+        self.assertIn('UNIQUE_DIFF_MARKER',job['source'])
+        self.assertNotIn('def total(rows):',job['source'])
+        self.assertNotIn('never_include_me',job['source'])
+
+    def test_reel_analytics_preview_import_duplicates_and_zero_views(self):
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        with self.db.transaction():
+            app.save(self.db,dict(
+                action='create',title='Overfitting in Hinglish',brief='Practice vs test paper analogy',
+                stage='Published',evidence='Posted 48h ago',next_step='Log 48h metrics',
+                post_id='reel-overfitting-01',views='',saves='',
+            ))
+            app.save(self.db,dict(
+                action='create',title='Train/Test Split',brief='Keep test set untouched',
+                stage='Published',evidence='Just posted',next_step='Wait 48h',
+                post_id='reel-split-02',views='',saves='',
+            ))
+
+        # Cannot import without previewing first
+        with self.assertRaises(ValueError):
+            app.save(self.db,dict(action='analytics_import',digest='missing'))
+
+        export_file=self.path/'local_reels_export.json'
+        export_file.write_text(json.dumps({
+            'posts':[
+                {
+                    'post_id':'reel-overfitting-01',
+                    'observed_at':'2026-12-26T18:00:00+05:30',
+                    'views':2000,
+                    'saves':12,
+                    'watch_time_sec':14200,
+                    'shares':19,
+                    'follows':5,
+                },
+                {
+                    'post_id':'reel-split-02',
+                    'observed_at':'2026-12-26T18:05:00+05:30',
+                    'views':0,
+                    'saves':0,
+                    'window':'0h-check',
+                },
+            ]
+        }))
+
+        # Step 1: Preview leaves database untouched and renders diff + 6.0 saves/1,000 + zero-view safe message
+        with self.db.transaction():
+            target=app.save(self.db,dict(action='analytics_preview',file_path=str(export_file),json_text=''))
+        self.assertEqual(target,'/create?analytics_preview=1#analytics')
+        self.assertEqual(self.one('SELECT count(*) FROM reel_metrics'),0)
+
+        preview_html=app.render(self.db,'create',{'analytics_preview':'1'})
+        self.assertIn('Pending import preview (nothing saved yet)',preview_html)
+        self.assertIn('6.0 saves per 1,000 views',preview_html)
+        self.assertIn('0 views (rate pending)',preview_html)
+        self.assertIn('watch_time_sec',preview_html)
+
+        # Step 2: Confirm import with matching digest persists snapshots, unknown metrics, and work totals
+        digest=json.loads((self.path/'outbox/analytics-preview.json').read_text())['digest']
+        with self.db.transaction():
+            app.save(self.db,dict(action='analytics_import',digest=digest))
+        self.assertEqual(self.one('SELECT count(*) FROM reel_metrics'),2)
+
+        r1=self.db.execute("SELECT views,saves FROM work WHERE post_id='reel-overfitting-01'").fetchone()
+        r2=self.db.execute("SELECT views,saves FROM work WHERE post_id='reel-split-02'").fetchone()
+        self.assertEqual(r1,{'views':'2000','saves':'12'})
+        self.assertEqual(r2,{'views':'0','saves':'0'})
+
+        snap1=self.db.execute("SELECT extra FROM reel_metrics WHERE post_id='reel-overfitting-01'").fetchone()
+        self.assertEqual(snap1['extra'],{'watch_time_sec':14200,'shares':19,'follows':5})
+
+        after_html=app.render(self.db,'create',{})
+        self.assertIn('6.0 saves per 1,000 views',after_html)
+        self.assertIn('0 views logged · rate pending',after_html)
+
+        # Step 3: Re-importing the same observation (even expressed in UTC Z) is rejected as a duplicate
+        dup_utc=json.dumps([{'post_id':'reel-overfitting-01','observed_at':'2026-12-26T12:30:00Z','views':2000,'saves':12}])
+        with self.assertRaises(ValueError):
+            app.save(self.db,dict(action='analytics_preview',file_path='',json_text=dup_utc))
+
+    def test_study_timer_midnight_kolkata_and_weekly_summary(self):
+        import study_timer
+        from workflows import week_summary
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        # Start at 23:30 IST on 2026-12-24 with a 60-minute planned estimate
+        with self.db.transaction():
+            sid=study_timer.start_session(self.db,'DBMS · Joins & Indexing','60',now='2026-12-24T23:30:00+05:30')
+            # Second concurrent timer must be blocked
+            with self.assertRaises(ValueError):
+                study_timer.start_session(self.db,'PDSA · Graphs','30',now='2026-12-24T23:35:00+05:30')
+            # Pause at 23:50 IST (20 min active before midnight)
+            study_timer.pause_session(self.db,sid,now='2026-12-24T23:50:00+05:30')
+            # Resume after midnight at 00:10 IST on 2026-12-25 (20 min break across midnight excluded)
+            study_timer.resume_session(self.db,sid,now='2026-12-25T00:10:00+05:30')
+            # Stop at 00:35 IST on 2026-12-25 (25 min active after midnight -> 45 min total)
+            total_secs=study_timer.stop_session(self.db,sid,now='2026-12-25T00:35:00+05:30')
+
+        self.assertEqual(total_secs,2700)
+        sessions=app.rows(self.db,'SELECT * FROM study_sessions')
+        self.assertEqual(len(sessions),1)
+        self.assertEqual(sessions[0]['state'],'Completed')
+        self.assertEqual(sessions[0]['active_seconds'],2700)
+        self.assertEqual(sessions[0]['estimated_minutes'],60)
+
+        # Weekly summary on 2026-12-25 includes full 45 min observed separately from 60 min estimate
+        rep_both=week_summary(datetime.date(2026,12,25),[],[],[],[],(),sessions)
+        self.assertIn('Observed study time (timer, excluding pauses): 45 min across 1 session(s) (DBMS · Joins & Indexing: 45 min)',rep_both)
+        self.assertIn('Planned study estimate (unverified estimate, separate from observed timer): 60 min across 1 session(s)',rep_both)
+
+        # Weekly summary on 2026-12-31 (window 2026-12-25..2026-12-31) includes ONLY the 25 min after Asia/Kolkata midnight
+        rep_split=week_summary(datetime.date(2026,12,31),[],[],[],[],(),sessions)
+        self.assertIn('Observed study time (timer, excluding pauses): 25 min across 1 session(s) (DBMS · Joins & Indexing: 25 min)',rep_split)
+
+    def test_pdf_inbox_scan_preserves_page_numbers_in_approved_cards(self):
+        import shutil
+        from test_pdf_pages import build_minimal_pdf
+        if not shutil.which('pdftotext'):
+            self.skipTest('pdftotext not installed')
+        pdf_file=self.path/'inbox/study/dbms_slides.pdf'
+        pdf_file.write_bytes(build_minimal_pdf([
+            'A superkey uniquely identifies each tuple in a relation.',
+            'A candidate key is a minimal superkey in relational theory.',
+            'In our table assume student_id is unique across rows.',
+        ]))
+        os.utime(pdf_file,(1,1))
+        with self.db.transaction():
+            engine.scan(self.db)
+        job=self.db.execute("SELECT id,source FROM jobs WHERE kind='study'").fetchone()
+        self.assertIn('[Page 1]',job['source'])
+        self.assertIn('[Page 2]',job['source'])
+        self.assertIn('[Page 3]',job['source'])
+
+        self.config(limit=1,enabled=True)
+        engine.step(self.db,lambda *_:contracts.example('study'))
+        with self.db.transaction():
+            engine.decide(self.db,job['id'],'accept')
+        notes=[r['notes'] for r in self.db.execute('SELECT notes FROM cards ORDER BY id').fetchall()]
+        self.assertIn('Evidence (Page 1): A superkey uniquely identifies each tuple',notes[0])
+        self.assertIn('Evidence (Page 2): A candidate key is a minimal superkey',notes[1])
+        self.assertIn('Evidence (Page 3): assume student_id is unique',notes[2])
+
+    def test_interactive_timed_practice_paper_hides_answers_until_clock_stops(self):
+        import practice_paper
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        with self.db.transaction():
+            app.save(self.db,dict(action='card',topic='DBMS · B+ Trees',question='Why are B+ tree leaves linked?',answer='HIDDEN_BPLUS_RANGE_SCAN_KEY',notes=''))
+            app.save(self.db,dict(action='card',topic='DBMS · ACID',question='What does Atomicity guarantee?',answer='HIDDEN_ATOMICITY_ALL_OR_NOTHING_KEY',notes=''))
+            cards=app.rows(self.db,'SELECT id FROM cards ORDER BY id')
+            # Push second card due date forward so neither due box nor writing view reveals its answer
+            self.db.execute("UPDATE cards SET due='2026-12-30',streak=1 WHERE id=%s",(cards[1]['id'],))
+            pid=practice_paper.start_paper(self.db,now='2026-12-25T10:00:00+05:30')
+
+        writing_html=app.render(self.db,'study',{})
+        self.assertIn('Finish writing & stop clock',writing_html)
+        self.assertNotIn('HIDDEN_ATOMICITY_ALL_OR_NOTHING_KEY',writing_html)
+
+        # Finish writing after 7 minutes (420 seconds)
+        c1,c2=cards[0]['id'],cards[1]['id']
+        with self.db.transaction():
+            elapsed=practice_paper.finish_writing(
+                self.db,pid,
+                {f'response_{c1}':'For fast range queries',f'response_{c2}':'Not sure'},
+                now='2026-12-25T10:07:00+05:30',
+            )
+        self.assertEqual(elapsed,420)
+
+        review_html=app.render(self.db,'study',{})
+        self.assertIn('Clock stopped at <b>7 min</b>',review_html)
+        self.assertIn('HIDDEN_BPLUS_RANGE_SCAN_KEY',review_html)
+        self.assertIn('HIDDEN_ATOMICITY_ALL_OR_NOTHING_KEY',review_html)
+
+        with self.db.transaction():
+            score,total=practice_paper.grade_paper(
+                self.db,pid,
+                {f'grade_{c1}':'yes',f'mistake_{c1}':'',f'grade_{c2}':'no',f'mistake_{c2}':'Forgot rollback rule'},
+                today=datetime.date(2026,12,25),
+            )
+        self.assertEqual((score,total),(1,2))
+        graded_html=app.render(self.db,'study',{})
+        self.assertIn('Score: 1 / 2',graded_html)
+        self.assertIn('7 min',graded_html)
+
+    def test_calendar_ics_export_for_approved_goals_has_no_duplicates_on_reimport(self):
+        import calendar_ics
+        review_id=self.put('review')
+        self.config(limit=1,enabled=True)
+        engine.step(self.db,lambda *_:contracts.example('review'))
+        with self.db.transaction():
+            engine.decide(self.db,review_id,'accept')
+            app.save(self.db,dict(action='goal',title='Finish 5 B+ tree split exercises'))
+            app.save(self.db,dict(action='export_ics'))
+
+        ics_path=self.path/'outbox/goals.ics'
+        self.assertTrue(ics_path.exists())
+        first_export=ics_path.read_text(encoding='utf-8')
+
+        # Re-exporting produces the exact same UIDs; importing twice yields zero duplicates
+        with self.db.transaction():
+            app.save(self.db,dict(action='export_ics'))
+        second_export=ics_path.read_text(encoding='utf-8')
+        self.assertEqual(first_export,second_export)
+
+        calendar_store={}
+        calendar_ics.import_ics_into_calendar(calendar_store,first_export)
+        self.assertEqual(len(calendar_store),2)
+        calendar_ics.import_ics_into_calendar(calendar_store,second_export)
+        self.assertEqual(len(calendar_store),2)
+
+    def test_cloud_wsgi_login_lockout_csrf_and_serverless_analytics_preview(self):
+        from io import BytesIO
+        from urllib.parse import urlencode
+        import database, web_auth, wsgi
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        with self.db.transaction():
+            app.save(self.db,dict(action='card',topic='DBMS',question='Confidential card question',answer='Secret answer',notes=''))
+            app.save(self.db,dict(
+                action='create',title='Cloud Reel',brief='Brief',stage='Published',
+                evidence='Posted',next_step='Log',post_id='cloud-reel-1',views='',saves='',
+            ))
+
+        pw='StrongOwnerPassphrase2026!'
+        pw_hash=web_auth.hash_password(pw)
+
+        class _NoCloseConn:
+            def __init__(self, inner): self._inner = inner
+            def __getattr__(self, k): return getattr(self._inner, k)
+            def close(self): pass
+
+        def call_wsgi(method, path, form_dict=None, cookie='', ip='203.0.113.10', query=''):
+            raw_body=urlencode(form_dict or {},doseq=True).encode('utf-8') if form_dict is not None else b''
+            env={
+                'REQUEST_METHOD':method,
+                'PATH_INFO':path,
+                'QUERY_STRING':query,
+                'CONTENT_LENGTH':str(len(raw_body)),
+                'HTTP_COOKIE':cookie,
+                'HTTP_X_FORWARDED_FOR':ip,
+                'HTTP_X_FORWARDED_PROTO':'https',
+                'wsgi.url_scheme':'https',
+                'wsgi.input':BytesIO(raw_body),
+            }
+            meta={}
+            def start_resp(status, headers):
+                meta['status']=status
+                meta['headers']=dict(headers)
+            body=b''.join(wsgi.app(env,start_resp)).decode('utf-8')
+            return meta['status'], meta['headers'], body
+
+        env_vars={'FOUR_SYSTEMS_AUTH_HASH':pw_hash,'FOUR_SYSTEMS_CSRF_SECRET':'unit-test-csrf-secret','FOUR_SYSTEMS_CLOUD':'1'}
+        with patch.dict(os.environ,env_vars,clear=False), patch.object(database,'connect',side_effect=lambda:_NoCloseConn(self.db)):
+            # 1. Unauthenticated request redirects to /login and leaks zero private content
+            st,hdr,body=call_wsgi('GET','/study')
+            self.assertTrue(st.startswith('303'))
+            self.assertEqual(hdr['Location'],'/login?next=/study')
+            self.assertNotIn('Confidential card question',body)
+
+            # 2. Five wrong password attempts from IP 1 trigger 429 brute-force lockout even on 6th right password
+            for _ in range(5):
+                st,_,_=call_wsgi('POST','/login',{'password':'WrongPassword999!','next':'/study'},ip='198.51.100.7')
+                self.assertTrue(st.startswith('401'))
+            st,_,lock_body=call_wsgi('POST','/login',{'password':pw,'next':'/study'},ip='198.51.100.7')
+            self.assertTrue(st.startswith('429'))
+            self.assertIn('Locked for 15 minutes',lock_body)
+
+            # 3. Valid login from owner's IP sets __Host-fs_session cookie and unlocks /study
+            st,hdr,_=call_wsgi('POST','/login',{'password':pw,'next':'/study'},ip='203.0.113.55')
+            self.assertTrue(st.startswith('303'))
+            set_cookie=hdr['Set-Cookie']
+            self.assertTrue(set_cookie.startswith('__Host-fs_session='))
+            cookie_pair=set_cookie.split(';',1)[0]
+
+            st,_,study_html=call_wsgi('GET','/study',cookie=cookie_pair)
+            self.assertTrue(st.startswith('200'))
+            self.assertIn('Confidential card question',study_html)
+
+            # 4. Forged CSRF token on POST /save is rejected with 403
+            st,_,_=call_wsgi('POST','/save',{'token':'forged','action':'goal','title':'Attack'},cookie=cookie_pair)
+            self.assertTrue(st.startswith('403'))
+
+            # 5. Extract valid HMAC CSRF token and verify serverless H09 analytics preview -> import via web_state (zero disk writes)
+            raw_tok=cookie_pair.split('=',1)[1]
+            csrf=web_auth.csrf_for_session(web_auth.token_sha256(raw_tok))
+            shutil_rm=self.path/'outbox'
+            if shutil_rm.exists():
+                for child in shutil_rm.iterdir(): child.unlink()
+                shutil_rm.rmdir()
+
+            payload=json.dumps([{'post_id':'cloud-reel-1','observed_at':'2026-12-27T18:00:00+05:30','views':2000,'saves':12,'shares':9}])
+            st,hdr,_=call_wsgi('POST','/save',{'token':csrf,'action':'analytics_preview','json_text':payload},cookie=cookie_pair)
+            self.assertTrue(st.startswith('303'))
+            st,_,prev_html=call_wsgi('GET','/create',cookie=cookie_pair,query='analytics_preview=1')
+            self.assertIn('6.0 saves per 1,000 views',prev_html)
+            saved_digest=self.db.execute("SELECT payload FROM web_state WHERE key='analytics_preview'").fetchone()['payload']['digest']
+            st,_,_=call_wsgi('POST','/save',{'token':csrf,'action':'analytics_import','digest':saved_digest},cookie=cookie_pair)
+            self.assertTrue(st.startswith('303'))
+            self.assertEqual(self.one("SELECT count(*) FROM reel_metrics WHERE post_id='cloud-reel-1'"),1)
+
+            # 6. Sign out all devices revokes active session immediately
+            st,_,_=call_wsgi('POST','/logout',{'token':csrf,'all':'1'},cookie=cookie_pair)
+            self.assertTrue(st.startswith('303'))
+            st,hdr,_=call_wsgi('GET','/study',cookie=cookie_pair)
+            self.assertTrue(st.startswith('303'))
+            self.assertEqual(hdr['Location'],'/login?next=/study')

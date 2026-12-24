@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/index.py": {
+      "excludeFiles": "{**/test_*.py,local_tests.py,pg_checks.py,setup_db.py,transfer.py,manage.py,movie.py,inbox/**,outbox/**,examples/**,supabase/**}"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/(.*)",
+      "destination": "/api/index"
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+Overfitting | ML for beginners
+Make a faceless explainer in Roman Hindi with English technical terms. Compare memorising a practice paper with solving unfamiliar questions. Training accuracy alone cannot establish generalisation. Evaluation needs examples kept apart from training. Explain one limitation of the analogy.

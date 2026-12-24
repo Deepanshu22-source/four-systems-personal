@@ -1,0 +1,5 @@
+Exam platform | Retry missed questions
+On the result page, offer a second practice attempt containing only questions answered incorrectly. Exclude skipped questions. Keep the original score intact. Here is my current Python function. Suggest a corrected implementation and tests.
+def missed(rows):
+    return [r for r in rows if r.get("correct") is not True]
+Each row has a question ID and a correct flag that is True, False or None for skipped.

@@ -1,0 +1,2 @@
+DBMS | Keys
+A superkey uniquely identifies each tuple in a relation. A candidate key is a minimal superkey. If an attribute can be removed from a superkey without losing uniqueness, that superkey is not minimal. A primary key is the candidate key chosen to identify rows. In a student table, assume student_id is unique and names may repeat.
