@@ -38,3 +38,35 @@ class JournalTests(unittest.TestCase):
         for bad in ('', 'AC', 'Z', None):
             with self.assertRaises(ValueError):
                 grade_quiz('C', bad)
+
+    def test_exam_retry_missed_fixture_preserves_original_and_order(self):
+        from workflows import exam_retry_missed
+        original = [
+            {'id': 'q1', 'correct': True},
+            {'id': 'q2', 'correct': False},
+            {'id': 'q3', 'correct': None},
+            {'id': 'q4'},
+            {'id': 'q5', 'correct': False},
+        ]
+        snapshot = [dict(r) for r in original]
+        retry_set = exam_retry_missed(original)
+        self.assertEqual([r['id'] for r in retry_set], ['q2', 'q5'])
+        self.assertEqual(original, snapshot)
+        self.assertEqual(exam_retry_missed([]), [])
+        self.assertEqual(exam_retry_missed([{'id': 'q1', 'correct': True}, {'id': 'q2', 'correct': True}]), [])
+
+    def test_subject_weekly_view_flags_small_sample_and_limits_reel_suggestion_to_one(self):
+        from workflows import subject_weekly_view
+        cards = [
+            dict(id=1, course='DBMS', topic='DBMS · Joins', question='LEFT JOIN NULL?', due='2026-12-25', miss_count=2, last_misconception='Filtered right table in WHERE'),
+            dict(id=2, course='PDSA', topic='PDSA · Heap', question='Heapify time?', due='2026-12-28', miss_count=1, last_misconception='Confused O(n) build with O(n log n)'),
+        ]
+        attempts = [
+            dict(day='2026-12-24', course='DBMS', topic='DBMS · Joins', correct=0, mistake='Filtered right table in WHERE'),
+            dict(day='2026-12-25', course='DBMS', topic='DBMS · Joins', correct=1, mistake=''),
+        ]
+        subjects, reel = subject_weekly_view(date(2026, 12, 25), cards, attempts)
+        self.assertEqual(len(subjects), 2)
+        self.assertTrue(subjects[0]['small_sample'])
+        self.assertIsNotNone(reel)
+        self.assertEqual(reel['subject'], 'DBMS')

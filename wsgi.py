@@ -36,15 +36,10 @@ def _read_post(environ):
         length = int(environ.get('CONTENT_LENGTH') or 0)
     except ValueError:
         return None
-    if not 0 < length <= 1_000_000:
+    if not 0 < length <= 6_000_000:
         return None
-    raw = environ['wsgi.input'].read(length).decode('utf-8')
-    pairs = parse_qsl(raw, keep_blank_values=True)
-    data = {k: v.strip() for k, v in pairs}
-    for multi_key in ('files', 'goal_idx'):
-        if any(k == multi_key for k, _ in pairs):
-            data[multi_key] = [v.strip() for k, v in pairs if k == multi_key and v.strip()]
-    return data
+    raw = environ['wsgi.input'].read(length)
+    return core_app.parse_post_body(environ.get('CONTENT_TYPE', ''), raw)
 
 
 def _respond(start_response, status, body_bytes, content_type='text/html; charset=utf-8', extra_headers=None, secure=True):
@@ -108,8 +103,8 @@ def application(environ, start_response):
         if path == 'login':
             if method == 'GET':
                 if session_hash:
-                    return _redirect(start_response, '/jobs', secure=secure)
-                html = web_auth.login_html(style_css, next_path=qargs.get('next', '/jobs')).encode('utf-8')
+                    return _redirect(start_response, '/today', secure=secure)
+                html = web_auth.login_html(style_css, next_path=qargs.get('next', '/today')).encode('utf-8')
                 return _respond(start_response, '200 OK', html, secure=secure)
             if method == 'POST':
                 form_data = _read_post(environ)
@@ -127,21 +122,21 @@ def application(environ, start_response):
                     web_auth.record_login_attempt(db, ip, ok)
                     if not ok:
                         html = web_auth.login_html(
-                            style_css, 'Incorrect passphrase.', next_path=form_data.get('next', '/jobs')
+                            style_css, 'Incorrect passphrase.', next_path=form_data.get('next', '/today')
                         ).encode('utf-8')
                         return _respond(start_response, '401 Unauthorized', html, secure=secure)
                     ua = environ.get('HTTP_USER_AGENT', '')
                     new_token, _ = web_auth.create_session(db, label=ua)
-                dest = form_data.get('next', '/jobs')
+                dest = form_data.get('next', '/today')
                 if not dest.startswith('/') or dest.startswith('//') or dest.startswith('/login'):
-                    dest = '/jobs'
+                    dest = '/today'
                 cookie = web_auth.build_set_cookie(new_token, secure=secure)
                 return _redirect(start_response, dest, extra_headers=[('Set-Cookie', cookie)], secure=secure)
             return _respond(start_response, '405 Method Not Allowed', b'Method not allowed', content_type='text/plain', secure=secure)
 
         # Every non-login route requires a verified active session.
         if not session_hash:
-            next_target = '/' + path if path in core_app.PAGES else '/jobs'
+            next_target = '/' + path if path in core_app.PAGES else '/today'
             return _redirect(start_response, f'/login?next={next_target}', secure=secure)
 
         csrf = web_auth.csrf_for_session(session_hash)
@@ -161,9 +156,27 @@ def application(environ, start_response):
             return _redirect(start_response, '/login', extra_headers=[('Set-Cookie', clear_cookie)], secure=secure)
 
         if method == 'GET':
+            if path.startswith('media/'):
+                cloud_tok = core_app.CLOUD_CTX.set(True)
+                try:
+                    media = core_app.serve_private_media(db, path)
+                finally:
+                    core_app.CLOUD_CTX.reset(cloud_tok)
+                if not media:
+                    return _respond(start_response, '404 Not Found', b'Not found', content_type='text/plain', secure=secure)
+                ctype, payload, fname = media
+                return _respond(
+                    start_response,
+                    '200 OK',
+                    payload,
+                    content_type=ctype,
+                    extra_headers=[('Content-Disposition', f'inline; filename="{fname}"')],
+                    secure=secure,
+                )
             if path == 'goals.ics':
                 goals = core_app.rows(db, 'SELECT * FROM goals WHERE done=0 ORDER BY id')
-                ics = calendar_ics.build_goals_ics(goals).encode('utf-8')
+                slots = core_app.rows(db, "SELECT * FROM schedule_slots WHERE status IN ('Planned','Started') ORDER BY id") if database.has_os_schema(db) else []
+                ics = calendar_ics.build_goals_ics(goals, slots=slots).encode('utf-8')
                 return _respond(
                     start_response,
                     '200 OK',
@@ -172,7 +185,7 @@ def application(environ, start_response):
                     extra_headers=[('Content-Disposition', 'attachment; filename="four-systems-goals.ics"')],
                     secure=secure,
                 )
-            page = path or 'jobs'
+            page = path or 'today'
             if page not in core_app.PAGES:
                 return _respond(start_response, '404 Not Found', b'Not found', content_type='text/plain', secure=secure)
             tok = core_app.TOKEN_CTX.set(csrf)

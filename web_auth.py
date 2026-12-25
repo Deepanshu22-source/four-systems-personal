@@ -143,9 +143,9 @@ def build_set_cookie(raw_token, secure, clear=False):
     return '; '.join(parts)
 
 
-def login_html(style_css, error_msg='', next_path='/jobs'):
+def login_html(style_css, error_msg='', next_path='/today'):
     h = lambda v: escape(str(v), quote=True)
-    safe_next = next_path if isinstance(next_path, str) and next_path.startswith('/') and not next_path.startswith('//') else '/jobs'
+    safe_next = next_path if isinstance(next_path, str) and next_path.startswith('/') and not next_path.startswith('//') else '/today'
     banner = f'<section class="tinted"><p><b>{h(error_msg)}</b></p></section>' if error_msg else ''
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">

@@ -5,12 +5,33 @@ import psycopg
 from psycopg.rows import dict_row
 
 CONFIG=Path.home()/'.config'/'four-systems'/'postgres.json'
-TABLES=('cards','attempts','work','goals','reviews','jobs','calls','validation_holds','checks','ticks','quizzes','quiz_attempts','reel_metrics','study_sessions','practice_papers')
+TABLES=(
+    'cards','attempts','work','goals','reviews','jobs','calls','checks','ticks',
+    'validation_holds','quizzes','quiz_attempts','reel_metrics','study_sessions','practice_papers',
+    'sources','commands','schedule_slots','automation_rules',
+)
 AUTH_TABLES=('web_sessions','login_attempts','web_state')
 ROLE='four_systems_app'
 
 def is_cloud():
     return bool(os.environ.get('VERCEL') or os.environ.get('FOUR_SYSTEMS_CLOUD'))
+
+def has_os_schema(db):
+    if db is None:
+        return False
+    row=db.execute("SELECT to_regclass('four_systems.sources') AS r").fetchone()
+    return bool(row and row['r'])
+
+def assert_disposable_test_params(params):
+    """Hard safety guard: automated tests must never connect to Supabase or production hosts."""
+    if not isinstance(params,dict):
+        raise RuntimeError('Test fixture requires explicit loopback connection parameters.')
+    host=str(params.get('host') or '').strip().lower()
+    if host!='127.0.0.1' or 'supabase' in host or 'pooler' in host:
+        raise RuntimeError(f'Refusing to run automated tests against non-loopback host: {host!r}')
+    env_host=os.environ.get('FOUR_SYSTEMS_PG_HOST','').strip().lower()
+    if env_host and ('supabase' in env_host or 'pooler' in env_host or env_host!='127.0.0.1'):
+        raise RuntimeError('Refusing to run automated tests while FOUR_SYSTEMS_PG_HOST points to a remote database.')
 
 def iso_row(cursor):
     make=dict_row(cursor)

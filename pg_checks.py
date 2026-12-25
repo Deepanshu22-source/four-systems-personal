@@ -11,9 +11,8 @@ class AutomationTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory()
         self.path=Path(self.temp.name)
         engine.BASE=app.BASE=self.path
-        if not PARAMS or PARAMS['host']!='127.0.0.1':
-            raise RuntimeError('Requires disposable loopback test fixture')
         import database
+        database.assert_disposable_test_params(PARAMS)
         self.db=database.session(PARAMS)
         self.tx=self.db.transaction()
         self.tx.__enter__()
@@ -784,3 +783,365 @@ class AutomationTests(unittest.TestCase):
         self.assertIn(f'Open draft (#{build_id})',build_html)
         opened_jobs_html=app.render(self.db,'jobs',{'open':str(build_id)})
         self.assertIn('<details open><summary>Read draft</summary>',opened_jobs_html)
+
+    def test_dbms_sql_joins_omnibox_end_to_end_conflict_missing_notes_and_partial_retry(self):
+        import omnibox, study_timer
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        # Keep worker asleep (local_only) first to prove slot reservation & single-source capture work while offline!
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='local_only',
+            enable=[],
+            daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        sql_cmd=(
+            'I finished DBMS Week 3 on SQL joins. Here are my notes. Record the lecture, prepare revision questions, '
+            'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on the mistake beginners make with LEFT JOIN. '
+            'I have 45 minutes tomorrow.'
+        )
+        sql_notes=(
+            'An INNER JOIN returns only rows with matching keys in both tables. '
+            'A LEFT JOIN keeps every row from the left table and fills unmatched right columns with NULL. '
+            'Filtering a right-table column in WHERE drops NULL rows and turns LEFT JOIN into INNER JOIN.'
+        )
+
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T16:00:00+05:30')):
+            with self.db.transaction():
+                res1=omnibox.submit_command(self.db,sql_cmd,supplied_notes=sql_notes)
+                # Second identical submission must NOT duplicate source, slots, or jobs
+                res2=omnibox.submit_command(self.db,sql_cmd,supplied_notes=sql_notes)
+            self.assertFalse(res1['deduplicated'])
+            self.assertTrue(res2['deduplicated'])
+            self.assertEqual(res1['command_id'],res2['command_id'])
+
+            self.assertEqual(self.one('SELECT count(*) FROM sources'),1)
+            self.assertEqual(self.one('SELECT count(*) FROM schedule_slots'),2)
+            # Zero Build jobs created! Only Study + Create queued
+            self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='build'"),0)
+            self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='study'"),1)
+            self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='create'"),1)
+
+            slots=app.rows(self.db,'SELECT duration_minutes,title FROM schedule_slots ORDER BY starts_at')
+            self.assertEqual([s['duration_minutes'] for s in slots],[30,15])
+
+            # Wake worker: simulate Study succeeding while Create initially fails -> PartialFailure retains Study!
+            (self.path/'settings.json').write_text(json.dumps(dict(
+                mode='antigravity_only',
+                enable=['study','build','create','review'],
+                daily_limit=4,
+                route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+            )))
+            sql_study_draft=dict(
+                title='DBMS Week 3 · SQL Joins',
+                summary='LEFT JOIN keeps unmatched left rows as NULL unless filtered away in WHERE.',
+                cards=[
+                    dict(question='What rows does INNER JOIN return?',answer='Only rows with matching keys in both tables.',quote='An INNER JOIN returns only rows with matching keys'),
+                    dict(question='How does LEFT JOIN handle unmatched right rows?',answer='Keeps every left row and fills right columns with NULL.',quote='fills unmatched right columns with NULL'),
+                    dict(question='Why does WHERE r.col > 0 break LEFT JOIN?',answer='It drops NULL right rows, turning it into INNER JOIN.',quote='drops NULL rows and turns LEFT JOIN into INNER JOIN'),
+                ],
+            )
+            call_num={'n':0}
+            def partial_gen(prov, prompt):
+                call_num['n']+=1
+                if call_num['n']==1:
+                    return sql_study_draft
+                raise ValueError('Simulated transient CLI failure on reel')
+
+            engine.step(self.db,partial_gen)
+            cmd_row=self.db.execute('SELECT state FROM commands WHERE id=%s',(res1['command_id'],)).fetchone()
+            self.assertEqual(cmd_row['state'],'PartialFailure')
+            study_job=self.db.execute("SELECT id,state FROM jobs WHERE kind='study'").fetchone()
+            create_job=self.db.execute("SELECT id,state FROM jobs WHERE kind='create'").fetchone()
+            self.assertEqual(study_job['state'],'Draft')
+            self.assertEqual(create_job['state'],'Paused')
+
+            # Retry ONLY failed Create step and approve both drafts
+            with self.db.transaction():
+                engine.decide(self.db,create_job['id'],'retry')
+            engine.step(self.db,lambda *_:contracts.example('create'))
+            with self.db.transaction():
+                engine.decide(self.db,study_job['id'],'accept')
+                engine.decide(self.db,create_job['id'],'accept')
+
+            self.assertEqual(self.one('SELECT count(*) FROM cards WHERE course=%s' % "'DBMS'"),3)
+            today_html=app.render(self.db,'today',{})
+            self.assertIn('DBMS Week 3',today_html)
+            self.assertIn('30m',today_html)
+            self.assertIn('15m',today_html)
+            self.assertIn('Optional exam-app suggestion (not queued)',today_html)
+
+            # Conflict check: requesting another slot at 2026-12-26 7:00 pm does NOT move existing 7 pm slots
+            with self.db.transaction():
+                conf_res=omnibox.submit_command(
+                    self.db,
+                    'Finished PDSA Week 2 on Merge Sort. Schedule practice tomorrow at 7 pm.',
+                    supplied_notes='Merge sort divides the array in half and merges in O(n log n) worst-case time.',
+                )
+            self.assertIsNotNone(conf_res['plan']['conflict'])
+            # Existing 2 slots stay untouched until owner accepts suggested alternative
+            self.assertEqual(self.one('SELECT count(*) FROM schedule_slots'),2)
+            with self.db.transaction():
+                omnibox.accept_conflict_alternative(self.db,conf_res['command_id'])
+            self.assertEqual(self.one('SELECT count(*) FROM schedule_slots'),3)
+
+            # Missing notes check: reserves non-conflicting 9 pm slot immediately and asks once for notes
+            with self.db.transaction():
+                miss_res=omnibox.submit_command(
+                    self.db,
+                    'Finished BDM Week 1 on Balance Sheets. Here are my notes. Schedule practice tomorrow at 9 pm.',
+                    supplied_notes='',
+                )
+            self.assertEqual(miss_res['state'],'NeedsInput')
+            self.assertEqual(self.one('SELECT count(*) FROM schedule_slots'),4)
+
+    def test_study_tutor_split_selective_approval_learning_mode_and_double_weekly_review(self):
+        import calendar_ics, datetime as dt
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        # 1. Long >24k lecture intake splits cleanly without losing the final section
+        long_notes=('Section A: A superkey uniquely identifies each tuple.\n\n' * 450) + 'FINAL_SECTION_MARKER: B+ tree leaves are linked.'
+        self.assertGreater(len(long_notes),24000)
+        with self.db.transaction():
+            app.save(self.db,dict(
+                action='study_intake',course='DBMS',week_label='Week 4',
+                lecture_title='Keys and B+ Trees',notes_text=long_notes,auto_split='1',
+            ))
+        queued_sources=[r['source'] for r in self.db.execute("SELECT source FROM jobs WHERE kind='study' ORDER BY id").fetchall()]
+        self.assertGreaterEqual(len(queued_sources),2)
+        self.assertTrue(any('FINAL_SECTION_MARKER' in s for s in queued_sources))
+
+        # 2. Rich Study draft with 3 cards + 1 MCQ supports selective per-item approval (2 of 3 cards + 1 MCQ)
+        first_jid=self.db.execute("SELECT id FROM jobs WHERE kind='study' ORDER BY id LIMIT 1").fetchone()['id']
+        rich_draft=dict(
+            title='DBMS Week 4 · Keys',
+            summary='Superkeys identify rows uniquely.',
+            cards=[
+                dict(question='Q1 superkey?',answer='A1',quote='A superkey uniquely identifies each tuple',hint='Row uniqueness'),
+                dict(question='Q2 skip me?',answer='A2',quote='Section A: A superkey uniquely identifies'),
+                dict(question='Q3 keep me?',answer='A3',quote='uniquely identifies each tuple'),
+            ],
+            mcqs=[dict(
+                question='What identifies each tuple uniquely?',
+                choice_a='Superkey',choice_b='Foreign key',choice_c='Null key',choice_d='View',
+                correct_option='A',explanation='By definition of superkey.',
+            )],
+        )
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',enable=['study','review'],daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        engine.step(self.db,lambda *_:rich_draft)
+        with self.db.transaction():
+            app.save(self.db,dict(action='accept',id=str(first_jid),study_preview='1',card_idx=['0','2'],mcq_idx=['0']))
+        self.assertEqual(self.one('SELECT count(*) FROM cards'),2)
+        self.assertEqual(self.one('SELECT count(*) FROM quizzes'),1)
+
+        # 3. Learning mode records student's own attempt, staged hints render, and repeat miss increments miss_count
+        study_html=app.render(self.db,'study',{})
+        self.assertIn('Hint stage 1',study_html)
+        self.assertIn('Write your own explanation or attempt first',study_html)
+        cid=self.db.execute('SELECT id FROM cards ORDER BY id LIMIT 1').fetchone()['id']
+        with self.db.transaction():
+            app.save(self.db,dict(action='grade',id=str(cid),grade='no',own_attempt='My first try',mistake='Confused minimal with composite'))
+        c_after=self.db.execute('SELECT miss_count,last_misconception FROM cards WHERE id=%s',(cid,)).fetchone()
+        self.assertEqual(c_after['miss_count'],1)
+        self.assertEqual(c_after['last_misconception'],'Confused minimal with composite')
+
+        # 4. Running the scheduled weekly review TWICE produces ONE scheduled job and ZERO duplicate accepted goals; manual revision stays distinguishable
+        cfg_wk=dict(mode='antigravity_only',paused=False,weekly=True,enable=['review'],route={'study':'agy','build':'agy','create':'agy','review':'agy'})
+        with self.db.transaction():
+            engine.routine(self.db,dt.datetime(2026,12,27,18,15),cfg_wk)
+            engine.routine(self.db,dt.datetime(2026,12,27,19,0),cfg_wk)
+        rev_jobs=app.rows(self.db,"SELECT id FROM jobs WHERE kind='review'")
+        self.assertEqual(len(rev_jobs),1)
+        engine.step(self.db,lambda *_:contracts.example('review'))
+        with self.db.transaction():
+            engine.decide(self.db,rev_jobs[0]['id'],'accept')
+            # Manual reflection saved alongside accepted AI review stays distinguishable by origin
+            app.save(self.db,dict(action='reflection',reflection='Manual Sunday reflection: 5h free next week.'))
+            # Re-submitting identical goal text does not create a duplicate
+            app.save(self.db,dict(action='goal',title=contracts.example('review')['goals'][0]))
+            app.save(self.db,dict(action='protect_focus',focus_title='DBMS Joins Deep Work'))
+            app.save(self.db,dict(action='export_ics'))
+
+        self.assertEqual(self.one('SELECT count(*) FROM goals WHERE done=0'),1)
+        origins={r['origin'] for r in self.db.execute('SELECT origin FROM reviews').fetchall()}
+        self.assertEqual(origins,{'accepted_ai','manual'})
+
+        ics_txt=(self.path/'outbox/goals.ics').read_text(encoding='utf-8')
+        self.assertIn('TZID=Asia/Kolkata',ics_txt)
+        cal={}
+        calendar_ics.import_ics_into_calendar(cal,ics_txt)
+        calendar_ics.import_ics_into_calendar(cal,ics_txt)
+        self.assertEqual(len(cal),2)
+
+    def test_build_fixed_test_runner_create_csv_conflict_and_offline_local_mode(self):
+        import sys, git_inspect, providers, study_timer
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        # 1. Build fixed test command blocks shell injection & inline eval, runs failing repo test, blocks Shipped, and loop-guards diagnostics
+        for unsafe in ('python3 -m unittest; echo pwned', 'python3 -c "import os"', 'bash -c ls'):
+            with self.assertRaises(ValueError):
+                git_inspect.validate_fixed_test_command(unsafe)
+
+        repo=self.path/'trusted_exam_repo'
+        repo.mkdir()
+        subprocess.run(['git','-C',str(repo),'init','-b','main'],check=True,capture_output=True)
+        subprocess.run(['git','-C',str(repo),'config','user.email','dev@example.com'],check=True)
+        subprocess.run(['git','-C',str(repo),'config','user.name','Dev'],check=True)
+        (repo/'test_retry.py').write_text(
+            'import unittest\nclass T(unittest.TestCase):\n    def test_fail(self): self.assertEqual(1, 2)\n'
+        )
+        subprocess.run(['git','-C',str(repo),'add','test_retry.py'],check=True)
+        subprocess.run(['git','-C',str(repo),'commit','-m','Failing test'],check=True,capture_output=True)
+
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T17:00:00+05:30')):
+            with self.db.transaction():
+                app.save(self.db,dict(action='select_repo',repo_path=str(repo)))
+                app.save(self.db,dict(action='save_trusted_test_cmd',trusted_test_cmd=f'{sys.executable} -m unittest'))
+                b_dest=app.save(self.db,dict(
+                    action='build',title='Retry missed exam items',brief='Return only False flags',
+                    stage='In progress',evidence='',next_step='Run tests',
+                ))
+                bid=int(b_dest.split('id=')[1])
+                app.save(self.db,dict(action='run_trusted_tests',id=str(bid)))
+
+            b_row=self.db.execute('SELECT stage,evidence,meta FROM work WHERE id=%s',(bid,)).fetchone()
+            self.assertEqual(b_row['stage'],'In progress')
+            self.assertFalse(b_row['meta']['last_test_run']['ok'])
+            self.assertIn('FAILED',b_row['evidence'])
+
+            # Failed test must NOT be allowed to transition to Shipped
+            with self.assertRaises(ValueError):
+                app.save(self.db,dict(
+                    action='build',id=str(bid),title='Retry missed exam items',brief='Return only False flags',
+                    stage='Shipped',evidence=b_row['evidence'],next_step='',
+                ))
+
+            # First diagnostic draft succeeds; immediate duplicate diagnostic draft hits loop guard
+            with self.db.transaction():
+                app.save(self.db,dict(action='diagnose_test_failure',id=str(bid)))
+            with self.assertRaisesRegex(ValueError,'loop guard'):
+                app.save(self.db,dict(action='diagnose_test_failure',id=str(bid)))
+
+            # 2. Create: Published reel schedules 48h reminder, CSV import + conflict comparison + cancel + older backfill
+            with self.db.transaction():
+                c_dest=app.save(self.db,dict(
+                    action='create',title='LEFT JOIN NULL trap',brief='30s Roman Hinglish',
+                    stage='Published',evidence='Posted',next_step='Check 48h',post_id='reel-leftjoin-01',views='',saves='',
+                ))
+                cid=int(c_dest.split('id=')[1])
+            self.assertEqual(self.one("SELECT count(*) FROM schedule_slots WHERE slot_kind='metrics_48h' AND work_id=%s" % cid),1)
+
+            csv_2000='post_id,observed_at,views,saves,shares,follows,window\nreel-leftjoin-01,2026-12-24T18:00:00+05:30,2000,12,18,4,48h\n'
+            with self.db.transaction():
+                app.save(self.db,dict(action='analytics_preview',json_text=csv_2000,allow_conflict_review='1'))
+                # Cancel leaves recorded values untouched
+                app.save(self.db,dict(action='analytics_preview',cancel='1'))
+            self.assertEqual(self.one("SELECT count(*) FROM reel_metrics WHERE post_id='reel-leftjoin-01'"),0)
+
+            with self.db.transaction():
+                app.save(self.db,dict(action='analytics_preview',json_text=csv_2000,allow_conflict_review='1'))
+            dig=json.loads((self.path/'outbox/analytics-preview.json').read_text())['digest']
+            with self.db.transaction():
+                app.save(self.db,dict(action='analytics_import',digest=dig))
+
+            # Conflicting value at same instant shows comparison table & Keep leaves 2000 untouched
+            csv_conflict='post_id,observed_at,views,saves\nreel-leftjoin-01,2026-12-24T18:00:00+05:30,2500,19\n'
+            with self.db.transaction():
+                app.save(self.db,dict(action='analytics_preview',json_text=csv_conflict,allow_conflict_review='1'))
+            conf_html=app.render(self.db,'create',{'analytics_preview':'1'})
+            self.assertIn('Conflicting values at same instant',conf_html)
+            conf_dig=json.loads((self.path/'outbox/analytics-preview.json').read_text())['digest']
+            # Importing without picking Keep/Replace raises ValueError
+            with self.assertRaises(ValueError):
+                app.save(self.db,dict(action='analytics_import',digest=conf_dig))
+            with self.db.transaction():
+                app.save(self.db,dict(action='analytics_import',digest=conf_dig,conflict_decision_0='keep'))
+
+            # Backfilling an older 1000-view snapshot keeps current view count at 2000
+            csv_older='post_id,observed_at,views,saves\nreel-leftjoin-01,2026-12-23T18:00:00+05:30,1000,9\n'
+            with self.db.transaction():
+                app.save(self.db,dict(action='analytics_preview',json_text=csv_older,allow_conflict_review='1'))
+            old_dig=json.loads((self.path/'outbox/analytics-preview.json').read_text())['digest']
+            with self.db.transaction():
+                app.save(self.db,dict(action='analytics_import',digest=old_dig))
+            cur_reel=self.db.execute("SELECT views,saves FROM work WHERE id=%s",(cid,)).fetchone()
+            self.assertEqual(cur_reel,{'views':'2000','saves':'12'})
+
+            # 3. Scenario 5: Disable generation & simulate both providers unavailable — local features + local media preview continue, new AI waits
+            (self.path/'settings.json').write_text(json.dumps(dict(
+                mode='local_only',paused=True,enable=[],daily_limit=4,
+                route={'study':'agy','build':'codex','create':'agy','review':'codex'},
+            )))
+            with patch.object(providers,'generate',side_effect=RuntimeError('Both providers offline')):
+                with self.db.transaction():
+                    sample_create_id=engine.put(self.db,'create','Offline sample',(SOURCE/'examples/create.txt').read_text(),demo=True)
+                    wait_job_id=engine.queue(self.db,'study',(SOURCE/'examples/study.txt').read_text())
+                    app.save(self.db,dict(action='card',topic='PDSA · Graphs',question='BFS queue or stack?',answer='Queue',notes=''))
+                    app.save(self.db,dict(action='check',task='A10'))
+                engine.step(self.db)
+                self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(wait_job_id,)).fetchone()['state'],'Queued')
+                media_res=app.serve_private_media(self.db,f'media/job-{sample_create_id}/subtitles.srt')
+                self.assertIsNotNone(media_res)
+                self.assertIn(b'00:00:00,000 --> 00:00:06,000',media_res[1])
+                today_offline=app.render(self.db,'today',{})
+                self.assertIn('AI paused',today_offline)
+
+    def test_z_two_concurrent_workers_leases_cache_and_unknown_outcome_recovery(self):
+        import threading, database
+        # Runs last on the disposable cluster using two independent restricted connections to test real FOR UPDATE SKIP LOCKED!
+        self.tx.__exit__(RuntimeError,RuntimeError(),None)
+        db1=database.session(PARAMS)
+        db2=database.session(PARAMS)
+        try:
+            (self.path/'settings.json').write_text(json.dumps(dict(
+                mode='antigravity_only',
+                enable=['study','build','create','review'],
+                daily_limit=4,
+                route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+            )))
+            jid=engine.queue(db1,'build',(SOURCE/'examples/build.txt').read_text())
+            launches=[]
+            barrier=threading.Barrier(2)
+            def slow_fake_gen(prov, prompt):
+                launches.append(prov)
+                return contracts.example('build')
+
+            def run_worker(conn, wid):
+                barrier.wait(timeout=5)
+                engine.step(conn,slow_fake_gen,worker_id=wid,now='2026-12-25T12:00:00+05:30')
+
+            t1=threading.Thread(target=run_worker,args=(db1,'mac-worker-1'))
+            t2=threading.Thread(target=run_worker,args=(db2,'mac-worker-2'))
+            t1.start(); t2.start()
+            t1.join(timeout=10); t2.join(timeout=10)
+
+            # Exactly ONE launch occurred across two simultaneous workers!
+            self.assertEqual(len(launches),1)
+            self.assertEqual(db1.execute('SELECT count(*) AS n FROM calls').fetchone()['n'],1)
+            self.assertEqual(db1.execute('SELECT state FROM jobs WHERE id=%s',(jid,)).fetchone()['state'],'Draft')
+
+            # Queueing another job with identical source+route reuses verified cache with ZERO extra launches
+            jid2=engine.put(db1,'build','Cache check',(SOURCE/'examples/build.txt').read_text(),key='distinct-fingerprint-2')
+            engine.step(db1,lambda *_: self.fail('Cache hit must spend 0 launches'),now='2026-12-25T12:05:00+05:30')
+            self.assertEqual(db1.execute('SELECT count(*) AS n FROM calls').fetchone()['n'],1)
+            j2_row=db1.execute('SELECT state,detail FROM jobs WHERE id=%s',(jid2,)).fetchone()
+            self.assertEqual(j2_row['state'],'Draft')
+            self.assertIn('0 launches spent',j2_row['detail'])
+
+            # Simulate a crashed worker whose lease expired AFTER provider dispatch started -> UnknownOutcome (never auto-retried!)
+            jid3=engine.put(db1,'study','Crash simulation',(SOURCE/'examples/study.txt').read_text(),key='crash-sim')
+            db1.execute(
+                "UPDATE jobs SET state='Running',executed_provider='agy',lease_owner='dead-worker',"
+                "lease_expires_at='2026-12-25T11:50:00+05:30',dispatch_uncertain=1 WHERE id=%s",
+                (jid3,),
+            )
+            engine.step(db1,lambda *_: self.fail('Uncertain job must wait for owner decision'),now='2026-12-25T12:10:00+05:30')
+            j3_row=db1.execute('SELECT state,detail FROM jobs WHERE id=%s',(jid3,)).fetchone()
+            self.assertEqual(j3_row['state'],'UnknownOutcome')
+            self.assertIn('model may have run',j3_row['detail'])
+        finally:
+            db1.close(); db2.close()
+            self.tx=self.db.transaction()
+            self.tx.__enter__()

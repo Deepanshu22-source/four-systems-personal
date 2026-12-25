@@ -208,3 +208,73 @@ def build_git_job_source(brief, raw_path, selected_paths):
     if len(source) > 24000:
         raise ValueError('Combined brief and excerpts exceed 24,000 characters. Select fewer excerpts.')
     return source
+
+
+ALLOWED_TEST_RUNNERS = ('pytest', 'python', 'python3', 'unittest', 'npm', 'pnpm', 'cargo', 'go')
+FORBIDDEN_SHELL_CHARS = set(';|&$`><\n\r')
+REDACT_OUT_RE = re.compile(r'(?i)(password|secret|token|api_key)\s*[:=]\s*\S+')
+
+
+def validate_fixed_test_command(cmd_str):
+    """Validate an owner-configured fixed test command (shell=False, no shell operators, allowlisted runner)."""
+    import shlex
+    raw = str(cmd_str or '').strip()
+    if not raw:
+        raise ValueError('Trusted local test command is disabled. Configure a fixed command first.')
+    if any(ch in FORBIDDEN_SHELL_CHARS for ch in raw):
+        raise ValueError('Shell operators (;, |, &, $, `, >, <) are not permitted in the fixed test command.')
+    argv = shlex.split(raw)
+    if not argv:
+        raise ValueError('Empty test command.')
+    exe_name = Path(argv[0]).name.lower()
+    if not (exe_name in ALLOWED_TEST_RUNNERS or exe_name.startswith('python3.') or exe_name == 'pytest'):
+        raise ValueError(f'Test runner "{exe_name}" is not in the safe local runner allowlist ({", ".join(ALLOWED_TEST_RUNNERS)}).')
+    if any(flag in argv for flag in ('-c', '--command', 'eval', 'exec')):
+        raise ValueError('Inline code execution flags (-c / eval) are not allowed in fixed test commands.')
+    return argv
+
+
+def run_fixed_repo_tests(repo_path, cmd_str, timeout_sec=60):
+    """Execute the owner-configured fixed test command (never model-derived) in a scrubbed environment."""
+    import time
+    root = validate_repo(repo_path)
+    argv = validate_fixed_test_command(cmd_str)
+    head_proc = _git_read(root, ['rev-parse', '--short', 'HEAD'])
+    commit_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else 'uncommitted'
+    clean_env = {
+        k: os.environ[k]
+        for k in ('HOME', 'USER', 'LOGNAME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL')
+        if k in os.environ
+    }
+    clean_env['PYTHONDONTWRITEBYTECODE'] = '1'
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(root),
+            env=clean_env,
+            text=True,
+            capture_output=True,
+            timeout=timeout_sec,
+        )
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        combined = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()
+        sanitised = REDACT_OUT_RE.sub(r'\1=[REDACTED]', combined)[-1800:]
+        return dict(
+            ok=(proc.returncode == 0),
+            exit_code=proc.returncode,
+            commit=commit_sha,
+            duration_ms=elapsed_ms,
+            command=' '.join(argv),
+            summary=sanitised or ('Tests passed with no output.' if proc.returncode == 0 else 'Test command exited with no output.'),
+        )
+    except subprocess.TimeoutExpired:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return dict(
+            ok=False,
+            exit_code=124,
+            commit=commit_sha,
+            duration_ms=elapsed_ms,
+            command=' '.join(argv),
+            summary=f'Timed out after {timeout_sec}s.',
+        )

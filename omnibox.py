@@ -1,0 +1,596 @@
+"""Deterministic English + Hinglish command parser, slot conflict resolver, and linked command executor."""
+from datetime import datetime, time, timedelta
+import hashlib, json, re
+from psycopg.types.json import Jsonb
+import database, engine, rules_engine, study_timer
+
+KNOWN_COURSES = ('DBMS', 'PDSA', 'BDM', 'MAD', 'MLF', 'MLT', 'MLP', 'TDS', 'STATS', 'MATH', 'PYTHON', 'JAVA')
+WEEKDAYS = {
+    'monday': 0, 'mon': 0, 'somwar': 0,
+    'tuesday': 1, 'tue': 1, 'tues': 1, 'mangalwar': 1,
+    'wednesday': 2, 'wed': 2, 'budhwar': 2,
+    'thursday': 3, 'thu': 3, 'thurs': 3, 'guruwar': 3,
+    'friday': 4, 'fri': 4, 'shukrawar': 4,
+    'saturday': 5, 'sat': 5, 'shaniwar': 5,
+    'sunday': 6, 'sun': 6, 'ravivar': 6,
+}
+
+
+def split_command_and_inline_notes(raw_text):
+    """Separate natural-language command instructions from inline pasted lecture notes."""
+    raw = str(raw_text or '').strip()
+    if not raw:
+        return '', ''
+    # Explicit marker like "Here are my notes:\n..." or "\nNotes:\n..."
+    marker = re.search(r'(?is)\b(?:here are my notes|lecture notes|notes)\s*[:\-]\s*(.+)$', raw)
+    if marker and len(marker.group(1).strip()) >= 20:
+        cmd_part = raw[:marker.start()].strip() or raw.splitlines()[0].strip()
+        return cmd_part, marker.group(1).strip()
+    # Multi-paragraph input where paragraph 1 is the command and paragraph 2+ are notes
+    if '\n\n' in raw:
+        first, rest = raw.split('\n\n', 1)
+        if len(rest.strip()) >= 30:
+            return first.strip(), rest.strip()
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if len(lines) >= 3 and len('\n'.join(lines[1:])) >= 40:
+        return lines[0].strip(), '\n'.join(lines[1:]).strip()
+    return raw, ''
+
+
+def _extract_course_and_week(cmd):
+    course = ''
+    for c in KNOWN_COURSES:
+        if re.search(rf'(?i)\b{re.escape(c)}\b', cmd):
+            course = c
+            break
+    if not course:
+        m_c = re.search(r'(?i)\bcourse\s*[:=]\s*([A-Za-z0-9_-]{2,20})', cmd)
+        if m_c:
+            course = m_c.group(1).upper()
+    week = ''
+    m_w = re.search(r'(?i)\bweek\s*(\d{1,2})\b', cmd)
+    if m_w:
+        week = f"Week {int(m_w.group(1))}"
+    return course, week
+
+
+def _extract_topic(cmd, course, week, last_topic=''):
+    # e.g. "I finished DBMS Week 3 on SQL joins."
+    patterns = (
+        r'(?i)\b(?:week\s*\d+|lecture\s*\d*|finished\s+[A-Za-z0-9 ]+?)\s+(?:on|about)\s+([^.;,\n]+)',
+        r'(?i)\blearned\s+about\s+([^.;,\n]+)',
+        r'(?i)\btopic\s*[:=\-]\s*([^.;,\n]+)',
+        r'(?i)\bstudy\s+([^.;,\n]+?)(?:\s+tomorrow|\s+kal|\s+today|\s+at\s+\d|$)',
+    )
+    for pat in patterns:
+        m = re.search(pat, cmd)
+        if m:
+            candidate = m.group(1).strip(' .,-')
+            candidate = re.sub(r'(?i)\s+(?:here are|and draft|and schedule).*$', '', candidate).strip()
+            if candidate and candidate.lower() not in ('this', 'it', 'ispe', 'that'):
+                return candidate[:120]
+    if re.search(r'(?i)\b(this|it|ispe|isi par|same topic)\b', cmd) and last_topic:
+        return last_topic
+    prefix = ' '.join(x for x in (course, week) if x)
+    return prefix or last_topic or 'Study session'
+
+
+def _extract_budget_minutes(cmd):
+    m = re.search(r'(?i)\bi\s+have\s+(\d{1,3})\s*(minutes?|mins?|min|hours?|hrs?|hr)\b', cmd)
+    if not m:
+        m = re.search(r'(?i)\bbudget\s*(?:is|:)?\s*(\d{1,3})\s*(minutes?|mins?|min|hours?|hrs?|hr)\b', cmd)
+    if not m:
+        return None
+    val = int(m.group(1))
+    unit = m.group(2).lower()
+    if unit.startswith('h'):
+        val *= 60
+    return max(10, min(val, 480))
+
+
+def _resolve_datetime_ist(cmd, ref_now):
+    """Resolve English & Hinglish relative dates/times ('today/aaj', 'tomorrow/kal', 'Sunday', '7 pm / shaam 7 baje') in IST."""
+    low = cmd.lower()
+    base_date = None
+    explicit_day = False
+
+    if re.search(r'\b(day after tomorrow|parson)\b', low):
+        base_date = ref_now.date() + timedelta(days=2)
+        explicit_day = True
+    elif re.search(r'\b(tomorrow|kal)\b', low):
+        base_date = ref_now.date() + timedelta(days=1)
+        explicit_day = True
+    elif re.search(r'\b(today|aaj|tonight)\b', low):
+        base_date = ref_now.date()
+        explicit_day = True
+    else:
+        for wname, widx in WEEKDAYS.items():
+            if re.search(rf'\b{wname}\b', low):
+                days_ahead = (widx - ref_now.weekday()) % 7
+                if days_ahead == 0 and ref_now.hour >= 18:
+                    days_ahead = 7
+                base_date = ref_now.date() + timedelta(days=days_ahead)
+                explicit_day = True
+                break
+
+    # Explicit YYYY-MM-DD
+    m_iso = re.search(r'\b(20\d{2}-\d{2}-\d{2})\b', low)
+    if m_iso:
+        try:
+            base_date = datetime.fromisoformat(m_iso.group(1)).date()
+            explicit_day = True
+        except ValueError:
+            pass
+
+    hour, minute = None, 0
+    # Match "at 7 pm", "7:30 pm", "7pm", "shaam 7 baje", "subah 8 baje", "19:00"
+    m_ampm = re.search(r'\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b', low)
+    m_baje = re.search(r'\b(?:(subah|dopahar|shaam|raat)\s+)?(\d{1,2})(?::(\d{2}))?\s*baje\b', low)
+    m_24h = re.search(r'\bat\s+([01]?\d|2[0-3]):([0-5]\d)\b', low)
+    if m_ampm:
+        h_val = int(m_ampm.group(1))
+        minute = int(m_ampm.group(2) or 0)
+        mer = m_ampm.group(3)
+        if mer == 'pm' and h_val < 12:
+            h_val += 12
+        elif mer == 'am' and h_val == 12:
+            h_val = 0
+        hour = h_val
+    elif m_baje:
+        period = (m_baje.group(1) or '').strip()
+        h_val = int(m_baje.group(2))
+        minute = int(m_baje.group(3) or 0)
+        if period in ('shaam', 'raat', 'dopahar') and h_val < 12:
+            h_val += 12
+        elif not period and h_val <= 8:
+            h_val += 12
+        hour = h_val % 24
+    elif m_24h:
+        hour = int(m_24h.group(1))
+        minute = int(m_24h.group(2))
+
+    has_schedule_word = bool(re.search(r'\b(schedule|practice|slot|remind|plan|kal|tomorrow)\b', low))
+    if not explicit_day and hour is None:
+        return None, True
+    if base_date is None:
+        base_date = ref_now.date()
+        if hour is not None and datetime.combine(base_date, time(hour, minute), tzinfo=study_timer.IST) <= ref_now:
+            base_date = base_date + timedelta(days=1)
+    ambiguous_time = False
+    if hour is None:
+        if not has_schedule_word:
+            return None, False
+        hour = 19
+        minute = 0
+        ambiguous_time = True
+    scheduled_dt = datetime.combine(base_date, time(hour, minute), tzinfo=study_timer.IST)
+    return scheduled_dt, ambiguous_time
+
+
+def find_slot_conflict(starts_at, duration_minutes, existing_slots):
+    """Check [starts_at, ends_at) against active Planned/Started slots without moving existing rows."""
+    req_start = study_timer.parse_ts(starts_at)
+    req_end = req_start + timedelta(minutes=duration_minutes)
+    active = []
+    for s in existing_slots or ():
+        if s.get('status') not in ('Planned', 'Started'):
+            continue
+        s_start = study_timer.parse_ts(s['starts_at'])
+        s_end = s_start + timedelta(minutes=int(s['duration_minutes']))
+        active.append((s_start, s_end, s))
+    active.sort(key=lambda x: x[0])
+
+    conflict = None
+    for s_start, s_end, row in active:
+        if req_start < s_end and req_end > s_start:
+            conflict = row
+            break
+    if not conflict:
+        return None, None
+
+    # Propose nearest conflict-free slot on the same day (first right after the conflict, then earlier)
+    c_end = study_timer.parse_ts(conflict['starts_at']) + timedelta(minutes=int(conflict['duration_minutes']))
+    candidates = [
+        c_end + timedelta(minutes=15),
+        c_end,
+        req_start - timedelta(minutes=duration_minutes + 15),
+        req_start + timedelta(hours=1),
+    ]
+    for cand in candidates:
+        cand_end = cand + timedelta(minutes=duration_minutes)
+        if not any(cand < e and cand_end > st for st, e, _ in active):
+            return conflict, cand
+    return conflict, c_end + timedelta(minutes=15)
+
+
+def parse_command(raw_text, supplied_notes='', now=None, last_context=None, existing_slots=()):
+    """Deterministically interpret a natural-language command into typed allowlisted operations."""
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    last_context = last_context or {}
+    cmd_text, inline_notes = split_command_and_inline_notes(raw_text)
+    notes = (supplied_notes or '').strip() or inline_notes
+    low = cmd_text.lower()
+
+    explicit_course, week = _extract_course_and_week(cmd_text)
+    course = explicit_course
+    if not course and re.search(r'\b(this|it|ispe|same)\b', low):
+        course = last_context.get('course', '')
+        week = week or last_context.get('week_label', '')
+    topic = _extract_topic(cmd_text, course, week, last_topic=last_context.get('active_topic', ''))
+
+    wants_create = bool(re.search(r'\b(reel|short|storyboard|hinglish|explainer|video script|make this a reel)\b', low))
+    # Build ONLY triggers on explicit software engineering requests — never on SQL/study/reel commands!
+    wants_build = bool(re.search(
+        r'\b(implement feature|build feature|fix bug|code review|review my code|pull request|unit test failure|sanitised diff|git diff)\b',
+        low,
+    ))
+    wants_review = bool(re.search(r'\b(weekly review|plan my week|sunday review|chief of staff)\b', low))
+    mentions_notes = bool(re.search(r'\b(here are my notes|record the lecture|lecture|revision questions|flashcards|quiz|prepare revision)\b', low))
+    wants_study = bool(
+        mentions_notes
+        or explicit_course
+        or re.search(r'\b(study|recall|practice questions|revision|quiz me)\b', low)
+        or (notes and not wants_build and not wants_review)
+    )
+    # Pure follow-up "make this a ... reel too" should not re-create a Study job unless asked
+    if wants_create and re.search(r'\bmake (?:this|it)\b.*\breel\b', low) and not mentions_notes:
+        wants_study = False
+
+    reel_focus = topic
+    dur_sec = 30
+    m_dur = re.search(r'\b(\d{2})[- ]second\b', low)
+    if m_dur:
+        dur_sec = max(15, min(90, int(m_dur.group(1))))
+    lang = 'Roman Hinglish' if ('hinglish' in low or not re.search(r'\bin english only\b', low)) else 'English'
+    if wants_create:
+        m_reel = re.search(r'(?i)\breel\s+(?:on|about)\s+([^.;\n]+)', cmd_text)
+        if m_reel:
+            reel_focus = re.sub(r'(?i)\s+i\s+have\s+\d+.*$', '', m_reel.group(1)).strip()
+
+    scheduled_dt, time_was_defaulted = _resolve_datetime_ist(cmd_text, ref_now)
+    budget_minutes = _extract_budget_minutes(cmd_text)
+
+    # Allocate time cleanly: e.g. 45 min with Study + Reel -> 30 min practice + 15 min reel review!
+    planned_slots = []
+    if scheduled_dt is not None:
+        if wants_study and wants_create:
+            total_b = budget_minutes or 45
+            study_mins = 30 if total_b == 45 else max(15, int(round((total_b * 2 / 3) / 5.0) * 5))
+            reel_mins = max(10, total_b - study_mins)
+            label_prefix = ' '.join(x for x in (course, week) if x)
+            s_title = f"{label_prefix + ' · ' if label_prefix else ''}{topic} practice".strip()
+            r_title = f"Review {dur_sec}s Hinglish reel · {reel_focus[:60]}"
+            planned_slots.append(dict(
+                slot_kind='study',
+                title=s_title,
+                starts_at=scheduled_dt.isoformat(timespec='seconds'),
+                starts_ist=study_timer.format_ist(scheduled_dt),
+                duration_minutes=study_mins,
+            ))
+            reel_start = scheduled_dt + timedelta(minutes=study_mins)
+            planned_slots.append(dict(
+                slot_kind='create',
+                title=r_title,
+                starts_at=reel_start.isoformat(timespec='seconds'),
+                starts_ist=study_timer.format_ist(reel_start),
+                duration_minutes=reel_mins,
+            ))
+        else:
+            mins = budget_minutes or 30
+            kind = 'create' if (wants_create and not wants_study) else ('build' if wants_build else 'study')
+            planned_slots.append(dict(
+                slot_kind=kind,
+                title=f"{course + ' · ' if course else ''}{topic} ({kind})",
+                starts_at=scheduled_dt.isoformat(timespec='seconds'),
+                starts_ist=study_timer.format_ist(scheduled_dt),
+                duration_minutes=mins,
+            ))
+
+    total_slot_mins = sum(s['duration_minutes'] for s in planned_slots)
+    conflict_row, alt_dt = (None, None)
+    if planned_slots:
+        conflict_row, alt_dt = find_slot_conflict(planned_slots[0]['starts_at'], total_slot_mins, existing_slots)
+
+    reusable_source_id = last_context.get('source_id') if (not notes and re.search(r'\b(this|it|ispe|same)\b', low)) else None
+    missing_notes = bool((wants_study or mentions_notes) and not notes and not reusable_source_id)
+
+    operations = []
+    if notes or reusable_source_id:
+        operations.append('Remember lecture/source once in private library')
+    elif missing_notes:
+        operations.append('Ask once for missing lecture notes before queueing Study/Reel generation')
+    for sl in planned_slots:
+        operations.append(f"Schedule {sl['duration_minutes']} min: {sl['title']} at {sl['starts_ist']}")
+    if wants_study:
+        operations.append(f"Prepare verified Study recap, recall cards & quiz for {course + ' ' if course else ''}{topic}")
+    if wants_create:
+        operations.append(f"Draft {dur_sec}s {lang} reel storyboard & subtitles on: {reel_focus}")
+    if wants_build:
+        operations.append(f"Queue Build implementation plan & test checklist for: {topic}")
+    if wants_review:
+        operations.append('Prepare 7-day Chief-of-Staff weekly review draft')
+
+    optional_exam_suggestion = ''
+    if wants_study and not wants_build:
+        optional_exam_suggestion = (
+            f"Optional exam-app suggestion (not queued): add a missed-question drill on "
+            f"{course + ' · ' if course else ''}{topic}."
+        )
+
+    estimated_launches = (1 if wants_study else 0) + (1 if wants_create else 0) + (1 if wants_build else 0) + (1 if wants_review else 0)
+
+    return dict(
+        command_text=cmd_text,
+        notes=notes,
+        reusable_source_id=reusable_source_id,
+        course=course,
+        week_label=week,
+        topic=topic,
+        wants_study=wants_study,
+        wants_create=wants_create,
+        wants_build=wants_build,
+        wants_review=wants_review,
+        reel_focus=reel_focus,
+        duration_sec=dur_sec,
+        language=lang,
+        budget_minutes=budget_minutes,
+        planned_slots=planned_slots,
+        time_was_defaulted=time_was_defaulted,
+        conflict=dict(
+            id=conflict_row['id'],
+            title=conflict_row['title'],
+            starts_ist=study_timer.format_ist(conflict_row['starts_at']),
+            duration_minutes=conflict_row['duration_minutes'],
+            suggested_starts_at=alt_dt.isoformat(timespec='seconds') if alt_dt else '',
+            suggested_starts_ist=study_timer.format_ist(alt_dt) if alt_dt else '',
+        ) if conflict_row else None,
+        missing_notes=missing_notes,
+        operations=operations,
+        optional_exam_suggestion=optional_exam_suggestion,
+        estimated_launches=estimated_launches,
+    )
+
+
+def latest_command_context(db):
+    if not database.has_os_schema(db):
+        return {}
+    row = db.execute(
+        'SELECT c.id,c.active_topic,c.source_id,s.course,s.week_label,s.content '
+        'FROM commands c LEFT JOIN sources s ON s.id=c.source_id '
+        "WHERE c.active_topic<>'' ORDER BY c.id DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else {}
+
+
+def compute_idempotency_key(raw_command, notes_text, day_iso):
+    norm_cmd = ' '.join(str(raw_command or '').split()).casefold()
+    norm_notes = hashlib.sha256(' '.join(str(notes_text or '').split()).encode()).hexdigest()
+    return hashlib.sha256(f'{day_iso}:{norm_cmd}:{norm_notes}'.encode()).hexdigest()
+
+
+def submit_command(
+    db,
+    raw_command,
+    supplied_notes='',
+    source_kind='notes',
+    origin_label='Today command',
+    preview_only=False,
+    use_suggested_slot=False,
+    explicit_key='',
+    now=None,
+):
+    """Create or reuse an idempotent command, reserve conflict-free slots immediately, and queue linked jobs."""
+    if not database.has_os_schema(db):
+        raise ValueError('Migration 008 is required for the Today omnibox command timeline.')
+    clean_raw = str(raw_command or '').strip()
+    if not clean_raw and not str(supplied_notes or '').strip():
+        raise ValueError('Enter a command or lecture notes.')
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    now_iso = ref_now.isoformat(timespec='seconds')
+
+    idem = explicit_key.strip() if explicit_key else compute_idempotency_key(clean_raw, supplied_notes, ref_now.date().isoformat())
+    existing_cmd = db.execute('SELECT * FROM commands WHERE idempotency_key=%s', (idem,)).fetchone()
+    if existing_cmd and existing_cmd['state'] != 'Preview':
+        return dict(command_id=existing_cmd['id'], deduplicated=True, plan=existing_cmd['parsed_plan'], state=existing_cmd['state'])
+
+    existing_slots = [dict(r) for r in db.execute("SELECT * FROM schedule_slots WHERE status IN ('Planned','Started')").fetchall()]
+    ctx = latest_command_context(db)
+    plan = parse_command(clean_raw, supplied_notes=supplied_notes, now=ref_now, last_context=ctx, existing_slots=existing_slots)
+
+    # Apply suggested conflict-free alternative slot only when explicitly chosen, never moving existing commitments!
+    slots_to_book = list(plan['planned_slots'])
+    if plan['conflict'] and use_suggested_slot and plan['conflict'].get('suggested_starts_at'):
+        cursor = study_timer.parse_ts(plan['conflict']['suggested_starts_at'])
+        rebuilt = []
+        for sl in slots_to_book:
+            rebuilt.append({
+                **sl,
+                'starts_at': cursor.isoformat(timespec='seconds'),
+                'starts_ist': study_timer.format_ist(cursor),
+            })
+            cursor = cursor + timedelta(minutes=sl['duration_minutes'])
+        slots_to_book = rebuilt
+        plan['planned_slots'] = rebuilt
+        plan['conflict_resolved_to'] = rebuilt[0]['starts_ist']
+        plan['conflict'] = None
+
+    plan_for_db = {k: v for k, v in plan.items() if k != 'notes'}
+    plan_for_db['has_notes'] = bool(plan['notes'] or plan['reusable_source_id'])
+
+    if preview_only:
+        if existing_cmd:
+            db.execute(
+                "UPDATE commands SET raw_input=%s,parsed_plan=%s,active_topic=%s,state='Preview',updated_at=%s WHERE id=%s",
+                (clean_raw, Jsonb(plan_for_db), plan['topic'], now_iso, existing_cmd['id']),
+            )
+            cid = existing_cmd['id']
+        else:
+            cid = db.execute(
+                "INSERT INTO commands(idempotency_key,raw_input,parsed_plan,active_topic,state,summary,created_at,updated_at) "
+                "VALUES(%s,%s,%s,%s,'Preview',%s,%s,%s) RETURNING id",
+                (idem, clean_raw, Jsonb(plan_for_db), plan['topic'], 'Preview ready — review actions below.', now_iso, now_iso),
+            ).fetchone()['id']
+        return dict(command_id=cid, deduplicated=False, plan=plan_for_db, state='Preview')
+
+    # 1. Store source ONCE (or reuse active follow-up source)
+    source_id = plan['reusable_source_id']
+    source_content = plan['notes']
+    if source_content:
+        lecture_label = ' · '.join(x for x in (plan['course'], plan['week_label'], plan['topic']) if x) or plan['topic']
+        source_id = engine.store_source(
+            db,
+            source_content,
+            lecture_title=lecture_label,
+            course=plan['course'],
+            week_label=plan['week_label'],
+            source_kind=source_kind,
+            origin_label=origin_label,
+        )
+    elif source_id:
+        s_row = db.execute('SELECT content FROM sources WHERE id=%s', (source_id,)).fetchone()
+        source_content = s_row['content'] if s_row else ''
+
+    state = 'NeedsInput' if plan['missing_notes'] else 'Active'
+    summary_msg = (
+        'Reserved independent schedule steps; paste or attach your lecture notes once to start Study/Reel drafts.'
+        if plan['missing_notes']
+        else 'Plan active — source linked across requested modules.'
+    )
+
+    if existing_cmd:
+        cid = existing_cmd['id']
+        db.execute(
+            'UPDATE commands SET raw_input=%s,parsed_plan=%s,source_id=%s,active_topic=%s,state=%s,summary=%s,updated_at=%s WHERE id=%s',
+            (clean_raw, Jsonb(plan_for_db), source_id, plan['topic'], state, summary_msg, now_iso, cid),
+        )
+    else:
+        cid = db.execute(
+            'INSERT INTO commands(idempotency_key,raw_input,parsed_plan,source_id,active_topic,state,summary,created_at,updated_at) '
+            'VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
+            (idem, clean_raw, Jsonb(plan_for_db), source_id, plan['topic'], state, summary_msg, now_iso, now_iso),
+        ).fetchone()['id']
+
+    # 2. Reserve non-conflicting practice/review slots immediately (even if Mac worker is asleep or notes are still pending!)
+    if slots_to_book and not plan['conflict']:
+        existing_cmd_slots = db.execute('SELECT count(*) AS n FROM schedule_slots WHERE command_id=%s', (cid,)).fetchone()['n']
+        if not existing_cmd_slots:
+            for sl in slots_to_book:
+                db.execute(
+                    'INSERT INTO schedule_slots(command_id,source_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) '
+                    "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
+                    (cid, source_id, sl['slot_kind'], sl['title'], sl['starts_at'], sl['duration_minutes'], clean_raw[:200], now_iso),
+                )
+
+    # 3. Queue requested AI jobs (never queueing an unrelated Build job!)
+    if not plan['missing_notes']:
+        _queue_jobs_for_plan(db, cid, source_id, source_content, plan)
+    return dict(command_id=cid, deduplicated=False, plan=plan_for_db, state=state)
+
+
+def _queue_jobs_for_plan(db, cid, source_id, source_content, plan):
+    eff = engine.effective_settings(db)
+    label_prefix = ' · '.join(x for x in (plan.get('course'), plan.get('week_label'), plan.get('topic')) if x) or 'Command'
+    if plan.get('wants_study') and source_content:
+        study_src = source_content
+        if len(study_src) > 24000:
+            study_src = study_src[:23500]
+        engine.queue(
+            db, 'study', study_src,
+            label=f'Cmd #{cid} · {label_prefix}',
+            requested_provider=eff['route']['study'],
+            command_id=cid,
+            source_id=source_id,
+        )
+    if plan.get('wants_create'):
+        create_parts = [
+            f"Learning objective / focus: {plan.get('reel_focus') or plan.get('topic')}",
+            f"Audience: Beginners | Format: {plan.get('duration_sec', 30)}-second faceless vertical reel | Language: {plan.get('language', 'Roman Hinglish')}",
+        ]
+        if source_content:
+            create_parts.append('Verified source notes:\n' + source_content[:18000])
+        else:
+            create_parts.append('Instruction:\n' + plan.get('command_text', '')[:18000])
+        create_src = '\n\n'.join(create_parts)[:23900]
+        engine.queue(
+            db, 'create', create_src,
+            label=f'Cmd #{cid} · Reel ({plan.get("topic", "")[:40]})',
+            requested_provider=eff['route']['create'],
+            command_id=cid,
+            source_id=source_id,
+        )
+        rules_engine.record_rule_outcome(db, 'concept_to_reel', f'Queued reel for {plan.get("topic", "topic")}')
+    if plan.get('wants_build'):
+        build_src = (source_content or plan.get('command_text', ''))[:23900]
+        engine.queue(
+            db, 'build', build_src,
+            label=f'Cmd #{cid} · Build',
+            requested_provider=eff['route']['build'],
+            command_id=cid,
+            source_id=source_id,
+        )
+    if plan.get('wants_review'):
+        engine.queue(
+            db, 'review', plan.get('command_text', 'Prepare weekly plan')[:4000],
+            label=f'Cmd #{cid} · Review',
+            requested_provider=eff['route']['review'],
+            command_id=cid,
+            source_id=source_id,
+        )
+
+
+def supply_missing_notes(db, command_id, notes_text, source_kind='notes', now=None):
+    """Complete a NeedsInput command once the owner pastes or uploads the missing lecture notes."""
+    row = db.execute('SELECT * FROM commands WHERE id=%s FOR UPDATE', (command_id,)).fetchone()
+    if not row or row['state'] != 'NeedsInput':
+        raise ValueError('Command is not waiting for notes.')
+    clean_notes = str(notes_text or '').strip()
+    if not clean_notes:
+        raise ValueError('Paste or upload your lecture notes to continue.')
+    plan = dict(row['parsed_plan'] or {})
+    lecture_label = ' · '.join(x for x in (plan.get('course'), plan.get('week_label'), plan.get('topic')) if x) or row['active_topic'] or 'Lecture notes'
+    sid = engine.store_source(
+        db,
+        clean_notes,
+        lecture_title=lecture_label,
+        course=plan.get('course', ''),
+        week_label=plan.get('week_label', ''),
+        source_kind=source_kind,
+        origin_label=f'Command #{command_id} notes',
+    )
+    plan['missing_notes'] = False
+    plan['has_notes'] = True
+    ts = (study_timer.parse_ts(now) if now is not None else study_timer.now_ist()).isoformat(timespec='seconds')
+    db.execute(
+        "UPDATE commands SET source_id=%s,parsed_plan=%s,state='Active',summary='Notes attached — jobs queued.',updated_at=%s WHERE id=%s",
+        (sid, Jsonb(plan), ts, command_id),
+    )
+    db.execute('UPDATE schedule_slots SET source_id=%s WHERE command_id=%s AND source_id IS NULL', (sid, command_id))
+    _queue_jobs_for_plan(db, command_id, sid, clean_notes, plan)
+    return sid
+
+
+def accept_conflict_alternative(db, command_id, now=None):
+    """Book the conflict-free alternative slot on owner approval without touching existing commitments."""
+    row = db.execute('SELECT * FROM commands WHERE id=%s FOR UPDATE', (command_id,)).fetchone()
+    if not row:
+        raise ValueError('Command not found.')
+    plan = dict(row['parsed_plan'] or {})
+    conflict = plan.get('conflict')
+    if not conflict or not conflict.get('suggested_starts_at'):
+        raise ValueError('No alternative slot pending on this command.')
+    ts = (study_timer.parse_ts(now) if now is not None else study_timer.now_ist()).isoformat(timespec='seconds')
+    cursor = study_timer.parse_ts(conflict['suggested_starts_at'])
+    rebuilt = []
+    for sl in plan.get('planned_slots') or ():
+        starts_iso = cursor.isoformat(timespec='seconds')
+        db.execute(
+            'INSERT INTO schedule_slots(command_id,source_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) '
+            "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
+            (command_id, row.get('source_id'), sl['slot_kind'], sl['title'], starts_iso, sl['duration_minutes'], row['raw_input'][:200], ts),
+        )
+        rebuilt.append({**sl, 'starts_at': starts_iso, 'starts_ist': study_timer.format_ist(cursor)})
+        cursor = cursor + timedelta(minutes=int(sl['duration_minutes']))
+    plan['planned_slots'] = rebuilt
+    plan['conflict_resolved_to'] = rebuilt[0]['starts_ist'] if rebuilt else ''
+    plan['conflict'] = None
+    db.execute('UPDATE commands SET parsed_plan=%s,updated_at=%s WHERE id=%s', (Jsonb(plan), ts, command_id))

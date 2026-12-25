@@ -1,5 +1,6 @@
-"""H12: Idempotent RFC 5545 (.ics) calendar export for approved weekly goals."""
+"""H12: Idempotent RFC 5545 (.ics) calendar export for approved weekly goals and IST study slots."""
 from datetime import date, timedelta
+import study_timer
 
 
 def escape_ics(text):
@@ -56,9 +57,20 @@ def goal_uid(goal):
     return f'foursystems-goal-{gid}@foursystems.local'
 
 
-def build_goals_ics(goals):
-    """Render open goals as an RFC 5545 VCALENDAR with deterministic UIDs."""
+def slot_uid(slot):
+    sid = int(slot['id'])
+    if sid <= 0:
+        raise ValueError('Slot must have a positive database ID.')
+    return f'foursystems-slot-{sid}@foursystems.local'
+
+
+def build_goals_ics(goals, slots=()):
+    """Render open goals and active IST schedule slots as an RFC 5545 VCALENDAR with deterministic UIDs."""
     open_goals = sorted((g for g in goals if not int(g.get('done', 0))), key=lambda g: int(g['id']))
+    active_slots = sorted(
+        (s for s in (slots or ()) if s.get('status') in ('Planned', 'Started')),
+        key=lambda s: int(s['id']),
+    )
     lines = [
         'BEGIN:VCALENDAR',
         'VERSION:2.0',
@@ -66,6 +78,16 @@ def build_goals_ics(goals):
         'CALSCALE:GREGORIAN',
         'METHOD:PUBLISH',
         'X-WR-CALNAME:Four Systems Commitments',
+        'X-WR-TIMEZONE:Asia/Kolkata',
+        'BEGIN:VTIMEZONE',
+        'TZID:Asia/Kolkata',
+        'BEGIN:STANDARD',
+        'DTSTART:19700101T000000',
+        'TZOFFSETFROM:+0530',
+        'TZOFFSETTO:+0530',
+        'TZNAME:IST',
+        'END:STANDARD',
+        'END:VTIMEZONE',
     ]
     for g in open_goals:
         title = str(g.get('title', '')).strip()
@@ -87,12 +109,30 @@ def build_goals_ics(goals):
             f'DESCRIPTION:{escape_ics(title)}',
             'END:VEVENT',
         ])
+    for s in active_slots:
+        title = str(s.get('title', '')).strip()
+        if not title:
+            continue
+        st_ist = study_timer.parse_ts(s['starts_at'])
+        en_ist = st_ist + timedelta(minutes=int(s.get('duration_minutes') or 30))
+        lines.extend([
+            'BEGIN:VEVENT',
+            f'UID:{slot_uid(s)}',
+            f'DTSTAMP:{st_ist.strftime("%Y%m%dT%H%M%S")}Z',
+            'SEQUENCE:0',
+            f'DTSTART;TZID=Asia/Kolkata:{st_ist.strftime("%Y%m%dT%H%M%S")}',
+            f'DTEND;TZID=Asia/Kolkata:{en_ist.strftime("%Y%m%dT%H%M%S")}',
+            'STATUS:CONFIRMED',
+            f'SUMMARY:{escape_ics(title[:90])}',
+            f'DESCRIPTION:{escape_ics(s.get("notes") or title)}',
+            'END:VEVENT',
+        ])
     lines.append('END:VCALENDAR')
     return '\r\n'.join(fold_ics_line(l) for l in lines) + '\r\n'
 
 
-def write_goals_ics(goals, dest_path):
-    ics_text = build_goals_ics(goals)
+def write_goals_ics(goals, dest_path, slots=()):
+    ics_text = build_goals_ics(goals, slots=slots)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     dest_path.write_bytes(ics_text.encode('utf-8'))
     count = sum(1 for g in goals if not int(g.get('done', 0)) and str(g.get('title', '')).strip())

@@ -123,3 +123,37 @@ class ReelAnalyticsTests(unittest.TestCase):
             analytics.plan_import(bad_post, self.reels, [], now=self.now)
         with self.assertRaises(ValueError):
             analytics.load_export_text('', 'https://instagram.com/export.json')
+
+    def test_csv_export_share_follow_rates_conflict_comparison_and_windows(self):
+        csv_text = (
+            'post_id,observed_at,views,saves,shares,follows,window\n'
+            'reel-overfitting-01,2026-12-24T18:00:00+05:30,2000,12,20,6,48h\n'
+            'reel-bias-02,2026-12-24T18:05:00+05:30,0,0,0,0,0h\n'
+        )
+        plan = analytics.plan_import(csv_text, self.reels, [], now=self.now)
+        first, second = plan['items']
+        self.assertEqual(first['rate_per_1000'], 6.0)
+        self.assertEqual(first['shares_per_1000'], 10.0)
+        self.assertEqual(first['follows_per_1000'], 3.0)
+        self.assertIsNone(second['rate_per_1000'])
+        self.assertIsNone(second['shares_per_1000'])
+
+        # Interactive conflict mode builds side-by-side comparison instead of failing upfront
+        existing = [dict(
+            id=44, post_id='reel-overfitting-01', observed_at='2026-12-24T18:00:00+05:30',
+            views=2000, saves=12, extra={'shares': 20},
+        )]
+        conflict_csv = (
+            'post_id,observed_at,views,saves,shares\n'
+            'reel-overfitting-01,2026-12-24T18:00:00+05:30,2400,18,22\n'
+        )
+        c_plan = analytics.plan_import(conflict_csv, self.reels, existing, now=self.now, allow_conflicts=True)
+        self.assertTrue(c_plan['has_conflicts'])
+        self.assertTrue(c_plan['items'][0]['is_conflict'])
+        self.assertEqual(c_plan['items'][0]['conflict']['existing_views'], 2000)
+
+        win = analytics.summarize_windows([
+            dict(observed_at='2026-12-24T18:00:00+05:30', views=2000, saves=12, extra={'shares': 20, 'window': '48h'}),
+        ], now=self.now)
+        self.assertEqual(win['windows'][0]['window'], '48h')
+        self.assertEqual(win['windows'][0]['sample_size'], 1)
