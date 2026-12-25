@@ -333,13 +333,14 @@ def render_today(db, form, field, h, args=None, form_data=None):
                     + field('budget_minutes', 'Exact available time budget (minutes, 5–480)', hint='15')
                     + '<button>Confirm budget &amp; book slots</button></form></div>'
                 )
-            if plan.get('missing_notes') or not plan.get('budget_unclear'):
+            if plan.get('missing_notes'):
+                notes_button = 'Save notes' if plan.get('budget_unclear') else 'Save notes &amp; queue drafts'
                 timeline += (
                     f'<div class="notice"><b>Attach missing notes once to resume Study/Reel generation</b>'
                     + form('command_supply_notes', cid).replace('<form method="post" action="/save">', '<form method="post" action="/save" enctype="multipart/form-data">')
                     + field('notes_text', 'Paste lecture notes', lines=3)
                     + '<label>Or upload notes (.txt, .md, .pdf)<input type="file" name="source_file" accept=".txt,.md,.pdf"></label>'
-                    + '<button>Save notes &amp; queue drafts</button></form></div>'
+                    + f'<button>{notes_button}</button></form></div>'
                 )
 
         if c_slots:

@@ -294,7 +294,7 @@ def find_slot_conflict(starts_at, duration_minutes, existing_slots):
     return conflict, c_end + timedelta(minutes=15)
 
 
-def parse_command(raw_text, supplied_notes='', now=None, last_context=None, existing_slots=()):
+def parse_command(raw_text, supplied_notes='', now=None, last_context=None, existing_slots=(), override_budget_minutes=None):
     """Deterministically interpret a natural-language command into typed allowlisted operations."""
     ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
     last_context = last_context or {}
@@ -339,7 +339,10 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
             reel_focus = re.sub(r'(?i)\s+i\s+have\s+\d+.*$', '', m_reel.group(1)).strip()
 
     scheduled_dt, time_was_defaulted = _resolve_datetime_ist(cmd_text, ref_now)
-    budget_minutes, budget_unclear, budget_prompt = _parse_time_budget(cmd_text)
+    if override_budget_minutes is not None:
+        budget_minutes, budget_unclear, budget_prompt = int(override_budget_minutes), False, ''
+    else:
+        budget_minutes, budget_unclear, budget_prompt = _parse_time_budget(cmd_text)
 
     # Allocate time cleanly without ever silently overbooking:
     # - Unclear budget wording holds slot booking and asks the owner before booking!
@@ -909,7 +912,7 @@ def switch_command_budget_choice(db, command_id, task_choice, now=None):
 def supply_missing_budget(db, command_id, budget_minutes_raw, now=None):
     """Resolve an unclear time budget on a NeedsInput command, check preview+saved fit, book slots, and queue jobs."""
     row = db.execute('SELECT * FROM commands WHERE id=%s FOR UPDATE', (int(command_id),)).fetchone()
-    if not row or row['state'] != 'NeedsInput':
+    if not row or row['state'] != 'NeedsInput' or not row['parsed_plan'].get('budget_unclear'):
         raise ValueError('Command is not waiting for budget clarification.')
     if not str(budget_minutes_raw or '').strip().isdecimal():
         raise ValueError('Enter an exact available time budget between 5 and 480 minutes.')
@@ -920,13 +923,18 @@ def supply_missing_budget(db, command_id, budget_minutes_raw, now=None):
     now_iso = ref_now.isoformat(timespec='seconds')
     old_plan = dict(row.get('parsed_plan') or {})
     existing_slots = [dict(r) for r in db.execute("SELECT * FROM schedule_slots WHERE status IN ('Planned','Started')").fetchall()]
+    src_id = row.get('source_id') or old_plan.get('reusable_source_id')
     src_content = ''
-    if row.get('source_id'):
-        srow = db.execute('SELECT content FROM sources WHERE id=%s', (row['source_id'],)).fetchone()
+    if src_id:
+        srow = db.execute('SELECT content FROM sources WHERE id=%s', (src_id,)).fetchone()
         src_content = srow['content'] if srow else ''
-    synthesized_cmd = re.sub(r'(?i)\bi\s+have\b[^.;\n]*', '', old_plan.get('command_text') or row['raw_input']).strip()
-    synthesized_cmd = f'{synthesized_cmd}. I have {mins} minutes.'
-    rebuilt = parse_command(synthesized_cmd, supplied_notes=src_content, now=ref_now, existing_slots=existing_slots)
+    rebuilt = parse_command(
+        old_plan.get('command_text') or row['raw_input'],
+        supplied_notes=src_content,
+        now=ref_now,
+        existing_slots=existing_slots,
+        override_budget_minutes=mins,
+    )
     if old_plan.get('requested_start_at') and rebuilt['planned_slots']:
         cursor = study_timer.parse_ts(old_plan['requested_start_at'])
         fixed_slots = []
@@ -943,32 +951,36 @@ def supply_missing_budget(db, command_id, budget_minutes_raw, now=None):
         ) if c_row else None
     _assert_slots_fit_budget(rebuilt['planned_slots'], mins)
     plan_for_db = {k: v for k, v in rebuilt.items() if k != 'notes'}
+    if old_plan.get('preview_revision'):
+        plan_for_db['preview_revision'] = old_plan['preview_revision']
     plan_for_db['has_notes'] = bool(src_content)
     still_missing_notes = bool(rebuilt['missing_notes'] and not src_content)
     plan_for_db['missing_notes'] = still_missing_notes
     new_state = 'NeedsInput' if still_missing_notes else 'Active'
     db.execute(
-        'UPDATE commands SET parsed_plan=%s,state=%s,summary=%s,updated_at=%s WHERE id=%s',
-        (Jsonb(plan_for_db), new_state, 'Time budget confirmed — schedule updated.', now_iso, row['id']),
+        'UPDATE commands SET parsed_plan=%s,source_id=COALESCE(source_id,%s),state=%s,summary=%s,updated_at=%s WHERE id=%s',
+        (Jsonb(plan_for_db), src_id, new_state, 'Time budget confirmed — schedule updated.', now_iso, row['id']),
     )
     if rebuilt['planned_slots'] and not rebuilt['conflict']:
-        for sl in rebuilt['planned_slots']:
-            db.execute(
-                'INSERT INTO schedule_slots(command_id,source_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) '
-                "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
-                (row['id'], row.get('source_id'), sl['slot_kind'], sl['title'], sl['starts_at'], sl['duration_minutes'], row['raw_input'][:200], now_iso),
-            )
+        existing_cmd_slots = db.execute('SELECT count(*) AS n FROM schedule_slots WHERE command_id=%s', (row['id'],)).fetchone()['n']
+        if not existing_cmd_slots:
+            for sl in rebuilt['planned_slots']:
+                db.execute(
+                    'INSERT INTO schedule_slots(command_id,source_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) '
+                    "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
+                    (row['id'], src_id, sl['slot_kind'], sl['title'], sl['starts_at'], sl['duration_minutes'], row['raw_input'][:200], now_iso),
+                )
         saved_mins = db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s', (row['id'],)).fetchone()['m']
         if saved_mins > mins:
             raise ValueError(f'Saved slots ({saved_mins} min) exceed available budget ({mins} min).')
     if not still_missing_notes:
-        _queue_jobs_for_plan(db, row['id'], row.get('source_id'), src_content, plan_for_db)
+        _queue_jobs_for_plan(db, row['id'], src_id, src_content, plan_for_db)
 
 
 def supply_missing_notes(db, command_id, notes_text, source_kind='notes', now=None):
-    """Complete a NeedsInput command once the owner pastes or uploads the missing lecture notes."""
+    """Attach the notes and wait for any outstanding time clarification before queuing drafts."""
     row = db.execute('SELECT * FROM commands WHERE id=%s FOR UPDATE', (command_id,)).fetchone()
-    if not row or row['state'] != 'NeedsInput':
+    if not row or row['state'] != 'NeedsInput' or not row['parsed_plan'].get('missing_notes'):
         raise ValueError('Command is not waiting for notes.')
     clean_notes = str(notes_text or '').strip()
     if not clean_notes:
@@ -987,12 +999,16 @@ def supply_missing_notes(db, command_id, notes_text, source_kind='notes', now=No
     plan['missing_notes'] = False
     plan['has_notes'] = True
     ts = (study_timer.parse_ts(now) if now is not None else study_timer.now_ist()).isoformat(timespec='seconds')
+    needs_time = bool(plan.get('budget_unclear'))
+    state = 'NeedsInput' if needs_time else 'Active'
+    summary = 'Notes saved. Confirm your available minutes to continue.' if needs_time else 'Notes attached — jobs queued.'
     db.execute(
-        "UPDATE commands SET source_id=%s,parsed_plan=%s,state='Active',summary='Notes attached — jobs queued.',updated_at=%s WHERE id=%s",
-        (sid, Jsonb(plan), ts, command_id),
+        "UPDATE commands SET source_id=%s,parsed_plan=%s,state=%s,summary=%s,updated_at=%s WHERE id=%s",
+        (sid, Jsonb(plan), state, summary, ts, command_id),
     )
     db.execute('UPDATE schedule_slots SET source_id=%s WHERE command_id=%s AND source_id IS NULL', (sid, command_id))
-    _queue_jobs_for_plan(db, command_id, sid, clean_notes, plan)
+    if not needs_time:
+        _queue_jobs_for_plan(db, command_id, sid, clean_notes, plan)
     return sid
 
 

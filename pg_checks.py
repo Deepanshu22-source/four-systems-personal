@@ -2149,6 +2149,83 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(self.db.execute('SELECT state FROM commands WHERE id=%s',(r_unclear['command_id'],)).fetchone()['state'],'Active')
             self.assertEqual(self.db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s',(r_unclear['command_id'],)).fetchone()['m'],20)
 
+    def test_notes_and_time_clarifications_in_either_order(self):
+        import omnibox, study_timer
+        (self.path / 'style.css').write_text((SOURCE / 'style.css').read_text())
+        cmd = ('I finished DBMS Week 3 on SQL joins. Here are my notes. Prepare revision questions, '
+               'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on LEFT JOIN. '
+               'I have only a little time tomorrow.')
+        now = study_timer.parse_ts('2026-12-26T10:00:00+05:30')
+        for first in ('notes', 'time'):
+            with self.subTest(first=first), self.db.transaction(force_rollback=True), patch.object(study_timer, 'now_ist', return_value=now):
+                cid = omnibox.submit_command(self.db, cmd)['command_id']
+                notes = dict(action='command_supply_notes', id=str(cid), notes_text='LEFT JOIN keeps all rows on the left.')
+                time_input = dict(action='command_supply_budget', id=str(cid), budget_minutes='20')
+                a, b = (notes, time_input) if first == 'notes' else (time_input, notes)
+                app.save(self.db, a)
+                def status():
+                    return self.db.execute('SELECT state FROM commands WHERE id=%s', (cid,)).fetchone()['state']
+                self.assertEqual(status(), 'NeedsInput')
+                self.assertEqual(self.one('SELECT count(*) FROM jobs'), 0)
+                if first == 'notes':
+                    self.assertEqual(self.one('SELECT count(*) FROM schedule_slots'), 0)
+                    self.assertIn('command_supply_budget', app.render(self.db, 'today', {}))
+                with self.assertRaises(ValueError):
+                    app.save(self.db, a)
+                app.save(self.db, b)
+                self.assertEqual(status(), 'Active')
+                slots = self.db.execute('SELECT duration_minutes,source_id FROM schedule_slots WHERE command_id=%s', (cid,)).fetchall()
+                self.assertEqual([s['duration_minutes'] for s in slots], [20])
+                self.assertIsNotNone(slots[0]['source_id'])
+                jobs = self.db.execute('SELECT kind FROM jobs WHERE command_id=%s ORDER BY kind', (cid,)).fetchall()
+                self.assertEqual([r['kind'] for r in jobs], ['create', 'study'])
+                self.assertEqual(self.one('SELECT count(*) FROM calls'), 0)
+
+    def test_preview_confirm_notes_and_range_budget_either_order_no_premature_ai_or_duplicates(self):
+        import omnibox, study_timer
+        (self.path / 'style.css').write_text((SOURCE / 'style.css').read_text())
+        (self.path / 'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only', paused=False, enable=['study', 'create'], daily_limit=4,
+            route={'study': 'agy', 'build': 'agy', 'create': 'agy', 'review': 'agy'},
+        )))
+        cmd = (
+            'I finished DBMS Week 3 on SQL joins. Here are my notes. Prepare revision questions, '
+            'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on LEFT JOIN. '
+            'I have 15 or 30 minutes tomorrow.'
+        )
+        now = study_timer.parse_ts('2026-12-26T10:30:00+05:30')
+        for first in ('notes', 'time'):
+            with self.subTest(first=first), self.db.transaction(force_rollback=True), patch.object(study_timer, 'now_ist', return_value=now):
+                prev = omnibox.submit_command(self.db, cmd, preview_only=True)
+                cid = prev['command_id']
+                rev = prev['plan']['preview_revision']
+                omnibox.confirm_preview_command(self.db, cid, rev)
+
+                notes_act = dict(action='command_supply_notes', id=str(cid), notes_text='LEFT JOIN keeps all rows on the left even without a right match.')
+                time_act = dict(action='command_supply_budget', id=str(cid), budget_minutes='45')
+                a, b = (notes_act, time_act) if first == 'notes' else (time_act, notes_act)
+
+                app.save(self.db, a)
+                # Active worker polling after only 1 of the 2 clarifications MUST NOT run premature AI calls!
+                engine.step(self.db, lambda *_: self.fail('Worker must not run AI before both notes and budget are supplied'), now=now)
+                self.assertEqual(self.one('SELECT count(*) FROM jobs'), 0)
+                self.assertEqual(self.one('SELECT count(*) FROM calls'), 0)
+
+                app.save(self.db, b)
+                # Duplicate confirmations or repeated attempts must raise ValueError and create 0 duplicate jobs
+                with self.assertRaises(ValueError):
+                    app.save(self.db, notes_act)
+                with self.assertRaises(ValueError):
+                    app.save(self.db, time_act)
+                omnibox.confirm_preview_command(self.db, cid, rev)
+
+                self.assertEqual(self.db.execute('SELECT state FROM commands WHERE id=%s', (cid,)).fetchone()['state'], 'Active')
+                slots = self.db.execute('SELECT duration_minutes,source_id FROM schedule_slots WHERE command_id=%s ORDER BY starts_at', (cid,)).fetchall()
+                self.assertEqual([s['duration_minutes'] for s in slots], [30, 15])
+                self.assertTrue(all(s['source_id'] is not None for s in slots))
+                jobs = self.db.execute('SELECT kind FROM jobs WHERE command_id=%s ORDER BY kind', (cid,)).fetchall()
+                self.assertEqual([r['kind'] for r in jobs], ['create', 'study'])
+
     def test_z_two_concurrent_workers_leases_cache_and_unknown_outcome_recovery(self):
         import threading, database
         # Runs last on the disposable cluster using two independent restricted connections to test real FOR UPDATE SKIP LOCKED!
