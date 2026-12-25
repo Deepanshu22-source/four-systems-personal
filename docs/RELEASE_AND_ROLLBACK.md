@@ -1,90 +1,92 @@
-# Four Systems Personal AI OS — Migration, Release, Rollback & Daily Guide
+# Four Systems Personal AI OS — Migration, Release, Rollback & Mac Checklist
 
-> **Current Status:** All upgrades are tested locally on branch `feat/personal-ai-os` against disposable PostgreSQL 18 clusters (`0` live AI calls during automated tests). Live Vercel Production (`main`) and your production Supabase database remain **untouched** until you explicitly run the release steps below.
+> **Verified vs. Unverified State:** Git `main` already includes the `cfcb637` Personal AI OS merge, and your local working tree now contains all 7 post-review repairs verified against disposable loopback PostgreSQL 18 (`32` unit + `31` integration tests passing, `0` live AI calls). Your **live Vercel deployment version, live Supabase schema migration status, Mac `launchd` worker state, and subscription/billing settings have not been modified or queried remotely** and should be checked explicitly with the checklist below before enabling unattended dispatch.
 
 ---
 
-## 1. Data Privacy Boundary (What Stays on Your Mac vs. Supabase vs. AI CLI)
+## 1. Data Privacy Boundary (Mac vs. Supabase vs. Official AI CLI)
 
 | Layer | Stored / Sent Data | Never Leaves Your Mac |
 | --- | --- | --- |
-| **MacBook Air M2 (`~/Projects/FourSystemsSupabase`)** | Original PDFs/files in `inbox/`, rendered `720x1280` `storyboard.mp4` & `card-*.png` in `outbox/`, `settings.json`, `~/.config/four-systems/postgres.json`, plaintext JSON backups, and CLI OAuth sessions (`agy`). | Large PDFs, `.mp4` videos, local Git repositories, test execution, and database/CLI credentials. |
-| **Supabase PostgreSQL (`four_systems` private schema)** | Structured cards, quizzes, attempts, timer segments, work items, reel metrics, goals, reviews, command timelines, permitted lecture/diff excerpts (`<=24,000` chars), and SHA-256 web session hashes. | Protected by TLS `verify-full`, `REVOKE ALL FROM PUBLIC, anon, authenticated`, and RLS for `four_systems_app`. |
-| **Official `agy` CLI (Google AI Ultra)** | Only the queued `source` excerpt for enabled workflows when your Mac worker runs (`useG1Credits=false`, `toolPermission='strict'`, `--sandbox`, `--mode plan`). | Never receives unrelated records, hidden home folders (`~/.config`, `~/.ssh`, `~/.gemini`), or unapproved route switches. |
+| **MacBook Air (`~/Projects/FourSystemsSupabase`)** | Original PDFs/files in `inbox/`, rendered `720x1280` `storyboard.mp4` & `card-*.png` in `outbox/`, `settings.json`, `~/.config/four-systems/postgres.json`, `0600` JSON backups, and local CLI OAuth sessions (`agy`). | Full PDFs, `.mp4` renders, local Git repositories, fixed local test execution, and database/CLI credentials. |
+| **Supabase PostgreSQL (`four_systems` private schema)** | Structured cards, quizzes, attempts, timer segments, work items, reel metrics, goals, reviews, command timelines, owner controls (`web_state['owner_controls']`), worker heartbeats (`web_state['worker_status']`), permitted excerpts (`<=24,000` chars), and SHA-256 session hashes. | Protected by TLS `verify-full`, `REVOKE ALL FROM PUBLIC, anon, authenticated`, and RLS for `four_systems_app`. |
+| **Official `agy` CLI (Google AI Ultra)** | Only the queued `source` excerpt for locally + remotely enabled workflows when your Mac worker claims a job (`useG1Credits=false`, `toolPermission='strict'`, `--sandbox`, `--mode plan`). | Never receives hidden home folders (`~/.config`, `~/.ssh`, `~/.gemini`), locally disabled workflows, or unapproved provider reroutes. |
 
 ---
 
-## 2. Pre-Release Backup & Additive Migration (`008_personal_os.sql`)
+## 2. Short Mac Checklist (Local Pause, Migrations, Worker Acknowledgement & Safe Dry Run)
 
-Run these commands in your private Terminal on your MacBook Air M2 **only when you are ready to authorise the production upgrade**:
+Run these commands in your private Terminal inside `~/Projects/FourSystemsSupabase`:
 
 ```bash
 cd ~/Projects/FourSystemsSupabase
 source .venv/bin/activate
 
-# 1. Pause live AI dispatches and take a full pre-upgrade JSON backup (0600 permissions)
+# 1. Hold new AI launches locally first (any in-flight call already running may finish)
 python3 manage.py pause
-python3 manage.py backup
 
-# 2. Apply additive migration 008_personal_os.sql (preserves all existing rows and all 146 checklist IDs)
-python3 setup_db.py --migrate
-
-# 3. Verify all 19 journal tables + restricted four_systems_app login
+# 2. Check current database schema readiness (explicitly audits all 22 tables + 008 OS columns)
 python3 manage.py dbcheck
-```
 
----
+# 3. If dbcheck reports missing 008 OS tables/columns, take an encrypted-disk backup and migrate:
+python3 manage.py backup
+python3 setup_db.py --migrate
+python3 manage.py dbcheck
 
-## 3. Dry-Run & Single-Job Owner Smoke Test (₹0 Extra Spend)
-
-Before resuming background scheduling, verify your CLI sign-in, Google AI Ultra `overage = Never` setting, and run the dry-run smoke test:
-
-```bash
-# Check CLI versions, agy login, Poppler, and FFmpeg (0 prompts sent)
+# 4. Check local CLI sign-in & confirm Google AI Ultra overage is set to Never (0 prompts sent)
 python3 manage.py doctor
 
-# Dry-run: prints provider destination, mode, today's IST launch count, and payload size (0 launches)
+# 5. Run a 100% read-only single-job dry run (0 DB writes, 0 jobs queued, 0 launches)
 python3 manage.py smoke-test
 
-# Optional 1-job live smoke test (only after confirming Google AI Ultra overage is set to Never):
+# 6. Trigger one safe worker poll while paused to record worker acknowledgement in web_state['worker_status']
+python3 manage.py run
+```
+
+After step 6, open `/rules` (locally or on your authenticated web dashboard) and confirm:
+- **Requested controls** match your desired pause/cap settings.
+- **Applied on Mac worker** shows your fresh poll timestamp in IST and **Acknowledged** (no `Pending Mac worker acknowledgement` warning).
+
+When you want to test **exactly one** isolated sample Study launch (skipping `inbox/`, weekly routines, and all other queued jobs):
+
+```bash
 python3 manage.py resume
 python3 manage.py smoke-test --execute --confirmed
 ```
 
 ---
 
-## 4. Authorising Cloud Web Release (GitHub → Vercel)
+## 3. Releasing Verified `main` Commits to GitHub & Vercel (When Ready)
 
-Once `setup_db.py --migrate` and `manage.py dbcheck` succeed:
+Note: `feat/personal-ai-os` was already merged into `main` at `cfcb637` — **do not** run stale branch-merge commands. Once you commit your local repairs on `main` and complete the Mac migration check above:
 
 ```bash
 cd ~/Projects/FourSystemsSupabase
-git checkout main
-git merge --ff-only feat/personal-ai-os
+git status
 git push origin main
 ```
 
-Pushing to `main` triggers your connected Vercel project (`four-systems-personal` in `fra1` Frankfurt) to deploy `/today`, `/rules`, and all upgraded workflows to **https://four-systems-personal.vercel.app**.
+Pushing `main` triggers your connected Vercel project (`four-systems-personal`) to deploy the updated `/today`, `/rules`, and `/jobs` views.
 
 ---
 
-## 5. Pause, Resume & macOS `launchd` Scheduler Controls
+## 4. Pause, Resume & macOS `launchd` Background Worker Controls
 
 ```bash
 cd ~/Projects/FourSystemsSupabase
 source .venv/bin/activate
 
-# Temporarily hold all AI launches while keeping local features & heartbeats running
+# Hold or resume dispatches locally (pause wins if EITHER local settings.json OR web /rules is paused)
 python3 manage.py pause
 python3 manage.py resume
 
-# Switch to Local-only mode (0 external AI calls; deterministic templates & scheduling continue)
+# Switch to Local-only mode (0 external AI calls; deterministic scheduling, cards, timers & analytics continue)
 python3 manage.py off
 
-# Enable all 4 workflows on Google AI Ultra (Antigravity-only, capped at 4 launches/IST day)
+# Enable workflows on Google AI Ultra (Antigravity-only, capped per IST day; lower of local vs web cap wins)
 python3 manage.py enable study build create review --antigravity-only --limit 4 --weekly --video --confirmed
 
-# Install, inspect, or remove the 15-minute macOS LaunchAgent
+# Manage the optional 15-minute macOS LaunchAgent
 python3 manage.py unschedule
 python3 manage.py schedule
 launchctl list | grep foursystems
@@ -92,54 +94,31 @@ launchctl list | grep foursystems
 
 ---
 
-## 6. Tested Rollback Plan
+## 5. Rollback Policy (Prefer Application Rollback With Preserved Data)
 
-### Code Rollback (Instant, Zero Data Loss)
-Because migration `008_personal_os.sql` is **100% additive** (all new columns have safe defaults and existing columns/constraints are preserved), rolling back the web app or Mac worker to `c1a3219` works immediately without dropping tables:
+### Recommended: Application & Deployment Rollback (Preserves All Data)
+Migration `008_personal_os.sql` and all post-review repairs are **100% additive** (every new table is independent and every new column carries safe defaults). **Always prefer rolling back the web deployment or local Git checkout while leaving your PostgreSQL data intact** — never run destructive `DROP TABLE` or `DROP COLUMN` commands during an incident rollback:
 
 ```bash
+# 1. Pause local Mac worker immediately
 cd ~/Projects/FourSystemsSupabase
-git checkout c1a3219
-# Optional: roll back Vercel production instantaneously via Vercel CLI:
+source .venv/bin/activate
+python3 manage.py pause
+
+# 2. Roll back Vercel web traffic to a previous healthy deployment (zero database loss):
 npx --yes vercel rollback
+
+# 3. Roll back local Mac worker code to an earlier commit (e.g. cfcb637 or c1a3219) while keeping all DB rows:
+git checkout <previous-commit-sha>
 ```
 
-### Schema Rollback (Only if you ever want to remove `008` objects)
-Run only after backing up `sources`, `commands`, `schedule_slots`, and `automation_rules` via `python3 manage.py backup`:
+Because `001`–`007` and `008` queries read only their known columns and new columns have defaults, rolling back the application code preserves every card, attempt, quiz, timer log, feature, reel metric, goal, review, source, command, and scheduled slot for inspection or forward recovery.
 
-```sql
-SET LOCAL search_path TO four_systems, pg_catalog;
-DROP TABLE IF EXISTS schedule_slots, automation_rules;
-ALTER TABLE jobs DROP COLUMN IF EXISTS command_id, DROP COLUMN IF EXISTS source_id,
-  DROP COLUMN IF EXISTS config_version, DROP COLUMN IF EXISTS prompt_cache_key,
-  DROP COLUMN IF EXISTS lease_owner, DROP COLUMN IF EXISTS lease_expires_at,
-  DROP COLUMN IF EXISTS dispatch_uncertain;
-ALTER TABLE work DROP COLUMN IF EXISTS command_id, DROP COLUMN IF EXISTS source_id,
-  DROP COLUMN IF EXISTS published_at, DROP COLUMN IF EXISTS metrics_due_at, DROP COLUMN IF EXISTS meta;
-ALTER TABLE cards DROP COLUMN IF EXISTS course, DROP COLUMN IF EXISTS week_label,
-  DROP COLUMN IF EXISTS lecture_title, DROP COLUMN IF EXISTS source_id, DROP COLUMN IF EXISTS source_job,
-  DROP COLUMN IF EXISTS hint, DROP COLUMN IF EXISTS card_kind, DROP COLUMN IF EXISTS miss_count,
-  DROP COLUMN IF EXISTS last_misconception;
-ALTER TABLE quizzes DROP COLUMN IF EXISTS course, DROP COLUMN IF EXISTS source_id, DROP COLUMN IF EXISTS source_job;
-ALTER TABLE attempts DROP COLUMN IF EXISTS score_origin, DROP COLUMN IF EXISTS own_attempt;
-ALTER TABLE goals DROP COLUMN IF EXISTS goal_status, DROP COLUMN IF EXISTS first_action,
-  DROP COLUMN IF EXISTS estimated_minutes, DROP COLUMN IF EXISTS finish_condition, DROP COLUMN IF EXISTS agenda_order;
-ALTER TABLE reviews DROP COLUMN IF EXISTS period_start, DROP COLUMN IF EXISTS period_end, DROP COLUMN IF EXISTS origin;
-ALTER TABLE calls DROP COLUMN IF EXISTS outcome;
-DROP TABLE IF EXISTS commands, sources;
-```
+### Full Backup Restore Into a Fresh Empty Database (Disaster Recovery Only)
+If you ever provision a brand-new empty Supabase project and want to restore a `0600` JSON snapshot from `~/.config/four-systems/backups/`:
 
-### Full Disaster Recovery into a Fresh Empty Database
 ```bash
 python3 manage.py off
 python3 transfer.py ~/.config/four-systems/backups/journal-YYYYMMDD-HHMMSS-ffffff.json
 python3 manage.py dbcheck
 ```
-
----
-
-## 7. Everyday Phone & Mac Workflow
-
-1. **Phone (`https://four-systems-personal.vercel.app` → `/today`):** Sign in to land on **Today**. Type one natural English or Hinglish command (e.g., *"I finished DBMS Week 3 on SQL joins..."*), paste or attach notes, and tap **Run plan**. Your practice slots reserve immediately even while your MacBook is shut.
-2. **Mac Wake-Up:** When your MacBook Air opens, `launchd` wakes `manage.py run`, claims queued work with a renewable lease, runs `agy`, renders silent `720x1280` `.mp4` storyboards locally, and updates your phone timeline.
-3. **Human Approval:** Tap **Approve** on `Today` or `Jobs` after checking quotes, answers, code criteria, or Hinglish scripts — nothing enters your permanent journal or marks code `Tested`/`Shipped` without you.

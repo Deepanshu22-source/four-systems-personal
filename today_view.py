@@ -13,7 +13,7 @@ def _greeting_ist(now_dt):
     return 'Good evening, Deepanshu'
 
 
-def _worker_pill(wstat, cfg, h):
+def _worker_pill(wstat, cfg, h, sync=None):
     health = wstat.get('health', 'never_connected')
     mode_labels = {
         'local_only': 'Local only (0 live AI calls)',
@@ -22,17 +22,21 @@ def _worker_pill(wstat, cfg, h):
     }
     mlabel = mode_labels.get(cfg.get('mode', 'local_only'), cfg.get('mode', 'local_only'))
     pending = wstat.get('pending_count', 0)
+    ack_note = ' · Pending Mac worker acknowledgement' if (sync and sync.get('pending_ack')) else ''
     if not database.is_cloud():
         if cfg.get('paused') or cfg.get('mode') == 'local_only':
-            return f'<span class="tag warn">AI paused · {h(mlabel)}</span> <small>{pending} queued</small>'
-        return f'<span class="tag">Local Mac · {h(mlabel)}</span> <small>{pending} queued</small>'
+            return f'<span class="tag warn">AI paused · {h(mlabel)}</span> <small>{pending} queued{h(ack_note)}</small>'
+        return f'<span class="tag">Local Mac · {h(mlabel)}</span> <small>{pending} queued{h(ack_note)}</small>'
+    if cfg.get('paused') or cfg.get('daily_limit', 4) == 0:
+        seen_txt = f'last seen {wstat["last_seen_ist"]}' if wstat.get('last_seen_ist') else 'no worker poll yet'
+        return f'<span class="tag warn">AI paused / cap {cfg.get("daily_limit", 0)} ({h(mlabel)})</span> <small>{h(seen_txt)} · {pending} waiting{h(ack_note)}</small>'
     if health == 'recent_contact':
-        return f'<span class="tag">Mac worker active</span> <small>{h(mlabel)} · seen {h(wstat["last_seen_ist"])} · {pending} queued</small>'
+        return f'<span class="tag">Mac worker active</span> <small>{h(mlabel)} · seen {h(wstat["last_seen_ist"])} · {pending} queued{h(ack_note)}</small>'
     if health == 'paused':
-        return f'<span class="tag warn">AI paused ({h(mlabel)})</span> <small>seen {h(wstat["last_seen_ist"])} · {pending} waiting</small>'
+        return f'<span class="tag warn">AI paused ({h(mlabel)})</span> <small>seen {h(wstat["last_seen_ist"])} · {pending} waiting{h(ack_note)}</small>'
     if health == 'overdue':
-        return f'<span class="tag warn">Mac worker asleep / overdue</span> <small>last seen {h(wstat["last_seen_ist"])} · {pending} queued for wake-up</small>'
-    return f'<span class="tag warn">Mac worker never connected</span> <small>{pending} queued</small>'
+        return f'<span class="tag warn">Mac worker asleep / overdue</span> <small>last seen {h(wstat["last_seen_ist"])} · {pending} queued for wake-up{h(ack_note)}</small>'
+    return f'<span class="tag warn">Mac worker never connected</span> <small>{pending} queued{h(ack_note)}</small>'
 
 
 def render_today(db, form, field, h, args=None, form_data=None):
@@ -43,6 +47,7 @@ def render_today(db, form, field, h, args=None, form_data=None):
     has_os = database.has_os_schema(db)
     cfg = engine.effective_settings(db)
     wstat = engine.worker_status(db, now=now_dt)
+    sync = engine.control_sync_status(db, now=now_dt)
 
     due_cards = [dict(r) for r in db.execute('SELECT id,topic,question,due,course FROM cards WHERE due<=%s ORDER BY due,id', (today_str,)).fetchall()]
     active_timer = db.execute("SELECT * FROM study_sessions WHERE state IN ('Running','Paused') LIMIT 1").fetchone()
@@ -64,11 +69,12 @@ def render_today(db, form, field, h, args=None, form_data=None):
         commands = [dict(r) for r in db.execute('SELECT * FROM commands ORDER BY id DESC LIMIT 6').fetchall()]
         needs_input_cmds = [c for c in commands if c['state'] == 'NeedsInput']
         conflict_cmds = [c for c in commands if (c.get('parsed_plan') or {}).get('conflict')]
-        metrics_due_reels = [dict(r) for r in db.execute(
-            "SELECT id,title,post_id,metrics_due_at FROM work WHERE kind='create' AND stage='Published' "
-            "AND views='' AND metrics_due_at IS NOT NULL AND metrics_due_at<=%s",
-            (now_dt.isoformat(timespec='seconds'),),
-        ).fetchall()]
+        if rules_engine.is_rule_enabled(db, 'published_48h_metrics'):
+            metrics_due_reels = [dict(r) for r in db.execute(
+                "SELECT id,title,post_id,metrics_due_at FROM work WHERE kind='create' AND stage='Published' "
+                "AND views='' AND metrics_due_at IS NOT NULL AND metrics_due_at<=%s",
+                (now_dt.isoformat(timespec='seconds'),),
+            ).fetchall()]
 
     # Determine the single clearest primary Next Action (<10 second answer #1)
     if active_timer:
@@ -102,7 +108,7 @@ def render_today(db, form, field, h, args=None, form_data=None):
         f'<section class="tinted">'
         f'<div class="split"><div><b>{h(_greeting_ist(now_dt))}</b><br>'
         f'<small>{now_dt:%A, %d %B %Y · %I:%M %p} IST · {calls_today}/{cfg["daily_limit"]} provider launches today</small></div>'
-        f'<div>{_worker_pill(wstat, cfg, h)}</div></div>'
+        f'<div>{_worker_pill(wstat, cfg, h, sync=sync)}</div></div>'
         f'<article><div class="split"><div><small><b>1 · WHAT SHOULD I DO NEXT?</b></small><br>'
         f'<b>{h(next_title)}</b></div>'
         f'<a class="btn" href="{h(next_href)}">{h(next_cta)}</a></div></article>'
@@ -264,15 +270,39 @@ def render_today(db, form, field, h, args=None, form_data=None):
         timeline += f'<p><small>{h(cmd["raw_input"])}</small></p>'
 
         if cmd['state'] == 'Preview':
-            timeline += '<div class="notice"><b>Editable plan preview (0 AI launches spent)</b><ul>'
+            rev = int(plan.get('preview_revision') or 1)
+            notes_badge = (
+                'Private draft source stored securely on server (not exposed in form fields).'
+                if plan.get('has_notes')
+                else 'No lecture notes attached yet — confirming reserves conflict-free slots and asks once for notes.'
+            )
+            timeline += '<div class="notice"><b>Editable plan preview (0 AI launches spent, 0 active slots booked)</b><ul>'
             for op in plan.get('operations') or ():
                 timeline += f'<li><small>{h(op)}</small></li>'
-            timeline += f'</ul><small>Estimated AI launches when worker runs: {plan.get("estimated_launches", 0)}</small>'
-            timeline += (
-                form('omnibox')
-                + f'<input type="hidden" name="command_text" value="{h(cmd["raw_input"])}">'
-                + '<button name="submit_mode" value="run">Confirm &amp; start plan</button></form></div>'
-            )
+            for def_item in plan.get('deferred_tasks') or ():
+                timeline += f'<li><small><span class="tag warn">Deferred</span> {h(def_item)}</small></li>'
+            timeline += f'</ul><p><small>{h(notes_badge)} · Estimated AI launches when worker runs: {plan.get("estimated_launches", 0)}</small></p>'
+            confirm_form = form('omnibox_confirm', cid) + f'<input type="hidden" name="revision" value="{rev}">'
+            if plan.get('budget_choice_available'):
+                b_mins = plan.get('budget_minutes', 15)
+                confirm_form += (
+                    f'<p><small><b>{b_mins}-minute budget choice:</b> Both tasks cannot fit without overbooking. Choose which slot to book today:</small></p>'
+                    f'<label class="choice"><input type="radio" name="task_choice" value="study" checked>'
+                    f'<span>Prioritise {b_mins}m Study practice today (defer Reel review)</span></label>'
+                    f'<label class="choice"><input type="radio" name="task_choice" value="create">'
+                    f'<span>Prioritise {b_mins}m Reel review today (defer Study practice)</span></label>'
+                )
+            if plan.get('conflict') and plan['conflict'].get('suggested_starts_ist'):
+                p_conf = plan['conflict']
+                confirm_form += (
+                    f'<p><small><span class="tag warn">Conflict detected</span> Overlaps "{h(p_conf.get("title", ""))}" at {h(p_conf.get("starts_ist", ""))}. '
+                    f'Suggested free slot: <b>{h(p_conf.get("suggested_starts_ist", ""))}</b>.</small></p>'
+                    f'<div class="row"><button name="use_suggested_slot" value="1">Confirm &amp; book suggested free slot</button>'
+                    f'<button class="alt">Confirm &amp; start plan (decide slot later)</button></div></form>'
+                )
+            else:
+                confirm_form += '<button>Confirm &amp; start plan</button></form>'
+            timeline += confirm_form + '</div>'
 
         if src_row:
             s_badge = ' · '.join(x for x in (src_row['course'], src_row['week_label'], src_row['lecture_title']) if x)
@@ -291,6 +321,19 @@ def render_today(db, form, field, h, args=None, form_data=None):
         if c_slots:
             slot_bits = '; '.join(f"{s['title']} ({s['duration_minutes']}m at {study_timer.format_ist(s['starts_at'])})" for s in c_slots)
             timeline += f'<p><small><b>2. Reserved slot(s):</b> {h(slot_bits)}</small></p>'
+
+        if cmd['state'] != 'Preview' and plan.get('deferred_tasks'):
+            for def_item in plan['deferred_tasks']:
+                timeline += f'<p><small><span class="tag warn">Deferred (budget limit)</span> {h(def_item)}</small></p>'
+            if plan.get('budget_choice_available'):
+                cur_focus = plan.get('selected_budget_focus') or 'study'
+                alt_focus = 'create' if cur_focus == 'study' else 'study'
+                alt_lbl = 'Switch reserved slot to Reel review' if alt_focus == 'create' else 'Switch reserved slot to Study practice'
+                timeline += (
+                    form('command_budget_choice', cid)
+                    + f'<input type="hidden" name="task_choice" value="{alt_focus}">'
+                    + f'<button class="alt">{alt_lbl}</button></form>'
+                )
 
         if c_jobs:
             timeline += '<p><small><b>3. Linked workflow tasks:</b></small></p>'
@@ -323,10 +366,13 @@ def render_today(db, form, field, h, args=None, form_data=None):
 
 def render_rules(db, form, field, h, args=None):
     args = args or {}
-    cfg = engine.effective_settings(db)
+    now_dt = study_timer.now_ist()
+    eff_cfg = engine.effective_settings(db)
+    form_cfg = engine.requested_settings(db)
+    sync = engine.control_sync_status(db, now=now_dt)
     has_os = database.has_os_schema(db)
     rules_list = rules_engine.ensure_rules(db) if has_os else []
-    dry_results = rules_engine.evaluate_periodic_rules(db, cfg, dry_run=True) if (has_os and args.get('dry_run') == '1') else []
+    dry_results = rules_engine.evaluate_periodic_rules(db, eff_cfg, dry_run=True) if (has_os and args.get('dry_run') == '1') else []
 
     mode_desc = {
         'local_only': 'Local only — deterministic scheduling, flashcards, quizzes, timers, analytics, and templates (0 external AI calls).',
@@ -334,24 +380,62 @@ def render_rules(db, form, field, h, args=None):
         'custom': 'Custom — deliberate client selection per workflow (Codex stays off unless ChatGPT sign-in & credit protection are confirmed).',
     }
 
-    left = '<section><h2>Provider mode &amp; safety controls</h2>'
-    left += f'<p><b>Active mode:</b> <span class="tag">{h(cfg["mode"])}</span> · Global pause: <b>{"On" if cfg.get("paused") else "Off"}</b></p>'
-    left += f'<p><small>{h(mode_desc.get(cfg["mode"], ""))}</small></p>'
-    if database.is_cloud():
-        left += (
-            '<div class="notice"><small>Provider credentials and CLI sign-ins live strictly on your MacBook Air M2. '
-            'You can pause/resume cloud-synced preferences below or run <code>python3 manage.py enable ...</code> on your Mac.</small></div>'
+    req_summary = (
+        f"Mode: {form_cfg['mode']} · Pause: {'On' if form_cfg.get('paused') else 'Off'} · "
+        f"Daily cap: {form_cfg['daily_limit']}/day · Enabled: {', '.join(form_cfg['enable']) or 'None'}"
+    )
+    if sync['requested_present'] and sync['requested_ok']:
+        req_line = f"<b>Requested controls (rev #{sync['requested_revision']}):</b> {h(req_summary)} <small>(saved {h(sync['requested_updated_ist'])})</small>"
+    elif not sync['requested_ok']:
+        req_line = f"<b>Requested controls:</b> <span class=\"tag warn\">Hold</span> {h(sync['requested_error'])}"
+    else:
+        req_line = f"<b>Requested controls (default/local):</b> {h(req_summary)}"
+
+    if sync['worker_connected']:
+        app_p = sync['applied']
+        app_en = ', '.join(app_p.get('enable') or ()) or 'None'
+        health_note = ' · worker poll overdue / asleep' if sync['worker_health'] == 'overdue' else ''
+        applied_line = (
+            f"<b>Applied on Mac worker (last poll {h(sync['worker_last_seen_ist'])}{h(health_note)}):</b> "
+            f"Mode: {h(app_p.get('mode', 'local_only'))} · Pause: {'On' if app_p.get('paused') else 'Off'} · "
+            f"Daily cap: {app_p.get('daily_limit', 0)}/day · Enabled: {h(app_en)} "
+            f"<small>(ack rev #{sync['ack_revision']})</small>"
         )
+    else:
+        applied_line = '<b>Applied on Mac worker:</b> <small>No real Mac worker poll recorded yet (last seen: never).</small>'
+
+    if sync['pending_ack']:
+        overdue_warn = ' Mac worker poll is currently overdue / asleep; queued jobs wait until wake-up.' if sync['worker_health'] == 'overdue' else ''
+        ack_banner = (
+            f'<p><span class="tag warn">Pending Mac worker acknowledgement</span> '
+            f'<small>Mac worker will apply revision #{sync["requested_revision"]} before its next job claim (and between queued jobs).{h(overdue_warn)}</small></p>'
+        )
+    elif sync['requested_present']:
+        ack_banner = (
+            f'<p><span class="tag">Acknowledged</span> '
+            f'<small>Applied on Mac worker at {h(sync["worker_last_seen_ist"])} (revision #{sync["ack_revision"]}).</small></p>'
+        )
+    else:
+        ack_banner = ''
+
+    left = '<section><h2>Provider mode &amp; safety controls</h2>'
+    left += f'<p><b>Effective mode:</b> <span class="tag">{h(eff_cfg["mode"])}</span> · Effective pause: <b>{"On" if eff_cfg.get("paused") else "Off"}</b> · Effective cap: <b>{eff_cfg["daily_limit"]}/day</b></p>'
+    left += f'<p><small>{h(mode_desc.get(eff_cfg["mode"], ""))}</small></p>'
+    left += (
+        f'<div class="notice"><small>{req_line}<br>{applied_line}</small>{ack_banner}'
+        f'<small><b>Dispatch safety:</b> Pausing or lowering the cap holds all new claims immediately before the next job (including subsequent jobs in one poll); '
+        f'any in-flight call already running on your Mac may finish. Lower caps and either pause (local or web) always win; remote settings never enable a module or provider disabled locally.</small></div>'
+    )
     left += form('save_mode_controls')
     mode_opts = ''.join(
-        f'<option value="{m}" {"selected" if cfg["mode"]==m else ""}>{m.replace("_", " ").title()}</option>'
+        f'<option value="{m}" {"selected" if form_cfg["mode"]==m else ""}>{m.replace("_", " ").title()}</option>'
         for m in rules_engine.PROVIDER_MODES
     )
     left += f'<label>Operating mode<select name="mode">{mode_opts}</select></label>'
-    left += '<small><b>Enabled AI workflows (ignored in Local only mode):</b></small>'
+    left += '<small><b>Enabled AI workflows (ignored in Local only mode; intersected with Mac local permissions):</b></small>'
     for k in engine.rules:
-        chk = 'checked' if k in cfg['enable'] else ''
-        r_prov = cfg['route'][k]
+        chk = 'checked' if k in form_cfg['enable'] else ''
+        r_prov = form_cfg['route'][k]
         left += (
             f'<div class="split" style="margin:6px 0">'
             f'<label class="choice" style="margin:0"><input type="checkbox" name="enable_kinds" value="{k}" {chk}>'
@@ -361,15 +445,20 @@ def render_rules(db, form, field, h, args=None):
             f'<option value="codex" {"selected" if r_prov=="codex" else ""}>codex (ChatGPT Plus opt-in)</option>'
             f'</select></div>'
         )
-    left += f'<div class="row">{field("daily_limit", "Daily launch cap (0–20)", str(cfg["daily_limit"]))}'
-    left += f'{field("daily_budget_minutes", "Daily study budget (min)", str(cfg.get("daily_budget_minutes", 90)))}</div>'
-    left += field('quiet_hours', 'Quiet hours (IST, HH:MM-HH:MM)', cfg.get('quiet_hours', '23:00-06:30'))
-    pause_chk = 'checked' if cfg.get('paused') else ''
+    left += f'<div class="row">{field("daily_limit", "Daily launch cap (0–20)", str(form_cfg["daily_limit"]))}'
+    left += f'{field("daily_budget_minutes", "Daily study budget (min)", str(form_cfg.get("daily_budget_minutes", 90)))}</div>'
+    left += field('quiet_hours', 'Quiet hours (IST, HH:MM-HH:MM)', form_cfg.get('quiet_hours', '23:00-06:30'))
+    pause_chk = 'checked' if form_cfg.get('paused') else ''
     left += f'<label class="choice"><input type="checkbox" name="paused" value="1" {pause_chk}><span><b>Global pause</b> — hold all new AI launches while keeping local features active</span></label>'
     left += '<button>Save automation controls</button></form></section>'
 
     right = '<section><div class="split"><h2>Automation rules</h2><a class="btn alt" href="/rules?dry_run=1">Run dry-run check</a></div>'
-    right += '<small>All rules execute inside this app and your existing Mac worker — no extra background daemons or external notifications are created.</small>'
+    right += (
+        '<small>All rules execute inside this app and your existing Mac worker — no extra background daemons or external notifications are created. '
+        '<b>Scope:</b> Pausing a rule stops its automatic trigger (such as <code>inbox/</code> auto-ingestion, scheduled Sunday 6 PM / Monday catch-up reviews, '
+        'automatic 48-hour post-publish metric reminders, missed-card paper priority boosts, and 7 AM / 9 PM automatic check-ins) while leaving unconsumed files and weekly ticks untouched. '
+        'Explicit manual actions you submit directly in Today, Study, Build, Create, Review or Jobs remain available anytime.</small>'
+    )
     if dry_results:
         right += '<div class="notice"><b>Dry-run result (0 database writes, 0 AI launches)</b><ul>'
         for line in dry_results:

@@ -24,6 +24,37 @@ def schedule(action):
     plist.write_bytes(plistlib.dumps(value))
     subprocess.run(['launchctl','bootstrap',domain,str(plist)],check=True)
 
+def run_smoke_test_command(db,execute=False,confirmed=False,gen=None,now=None):
+    res=engine.run_smoke_test(db,execute=execute,confirmed=confirmed,gen=gen,now=now)
+    lines=[
+        '=== Owner Single-Job Smoke Test ===',
+        f"Mode: {res['mode']} | Paused: {res['paused']} | Provider destination: {res['provider']}",
+        f"Payload size: {res['payload_chars']} chars (examples/study.txt, isolated single-job identity)",
+        f"Smoke result: {res['state']}" + (f" (Job #{res['job_id']})" if res['job_id'] else '') + ( ' [cached]' if res.get('cached') else ''),
+        f"Smoke launch delta: {res['launch_delta']} | Daily total (IST {res['day']}): {res['daily_count_before']} -> {res['daily_count_after']} / {res['daily_limit']}",
+        f"Detail: {res['detail']}",
+    ]
+    return res,'\n'.join(lines)
+
+def run_dbcheck(db):
+    lines=[]
+    audit=database.audit_schema(db)
+    present_set=set(audit['present_tables'])
+    for t in database.TABLES:
+        if t in present_set:
+            cnt=db.execute('SELECT count(*) AS n FROM four_systems.'+t).fetchone()['n']
+            lines.append(f'{t} {cnt}')
+    if audit['ready']:
+        lines.append('OS schema check: all required OS tables and columns exist.')
+        lines.append('Restricted login verified. Database ready.')
+    else:
+        if audit['missing_tables']:
+            lines.append('Missing required OS tables: '+', '.join(audit['missing_tables']))
+        if audit['missing_columns']:
+            lines.append('Missing required OS columns: '+', '.join(audit['missing_columns']))
+        lines.append('Restricted login verified, but schema upgrade is incomplete (not ready). Run: python3 setup_db.py --migrate')
+    return audit,'\n'.join(lines)
+
 def main():
     cli=argparse.ArgumentParser()
     cli.add_argument('action',choices=['dbcheck','doctor','demo','enable','off','pause','resume','run','export','schedule','unschedule','backup','list','hash-password','smoke-test'])
@@ -80,12 +111,6 @@ def main():
                 cfg['codex_confirmed']=True
             cfg.update(enable=args.values,daily_limit=args.limit,weekly=args.weekly,render=args.video)
         saved=engine.save_settings(cfg)
-        try:
-            with app.connect() as db:
-                with db.transaction():
-                    engine.record_worker_heartbeat(db,saved)
-        except (Exception,SystemExit):
-            pass
         print(saved)
         return
     import psycopg
@@ -97,23 +122,11 @@ def main():
             return
         raise
     if name=='smoke-test':
-        cfg=engine.settings()
-        sample=(root/'examples'/'study.txt').read_text().strip()
-        today=study_timer.today_ist()
-        used=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(today,)).fetchone()['n']
-        dest_prov=cfg['route']['study']
-        print('=== Owner Single-Job Smoke Test ===')
-        print(f"Mode: {cfg['mode']} | Paused: {cfg['paused']} | Provider destination: {dest_prov}")
-        print(f"Launches today (IST {today}): {used} / {cfg['daily_limit']} | Payload size: {len(sample)} chars (examples/study.txt)")
-        if not args.execute:
-            print('Dry-run only (0 jobs queued, 0 model launches). Re-run with --execute --confirmed to dispatch 1 harmless study job.')
-        else:
-            if not args.confirmed:
-                raise SystemExit('Pass --execute --confirmed after checking agy usage and overage=Never.')
-            with db.transaction():
-                jid=engine.queue(db,'study',sample,label='Owner smoke-test')
-            print(f'Queued Job #{jid}. Running 1 worker step...')
-            print('Launches today after step:',engine.tick(db))
+        if args.execute and not args.confirmed:
+            db.close()
+            raise SystemExit('Pass --execute --confirmed after checking agy usage and overage=Never.')
+        _,report=run_smoke_test_command(db,execute=args.execute,confirmed=args.confirmed)
+        print(report)
         db.close()
         return
     if name=='run':
@@ -124,10 +137,11 @@ def main():
         from transfer import backup
         print(backup(db))
     if name=='dbcheck':
-        from transfer import _active_tables
-        for t in _active_tables(db):
-            print(t,db.execute('SELECT count(*) AS n FROM four_systems.'+t).fetchone()['n'])
-        print('Restricted login verified. Database ready.')
+        audit,report=run_dbcheck(db)
+        print(report)
+        if not audit['ready']:
+            db.close()
+            raise SystemExit(1)
     if name=='demo':
         with db.transaction():
             db.execute("SELECT pg_advisory_xact_lock_shared(471933205)")
@@ -136,8 +150,13 @@ def main():
                 engine.export(db.execute('SELECT * FROM jobs WHERE id=%s',(i,)).fetchone(),args.video)
         print('Sample results are in outbox and the Jobs tab.')
     if name=='export':
-        row=db.execute('SELECT * FROM jobs WHERE id=%s AND result!=""',(int(args.values[0]),)).fetchone()
-        if not row: raise SystemExit('No draft with this ID.')
+        if not args.values or not str(args.values[0]).isdecimal():
+            db.close()
+            raise SystemExit('Specify a numeric job ID to export.')
+        row=db.execute("SELECT * FROM jobs WHERE id=%s AND result<>%s",(int(args.values[0]),"")).fetchone()
+        if not row:
+            db.close()
+            raise SystemExit('No draft with this ID.')
         engine.export(row,args.video)
         with db.transaction(): db.execute("UPDATE jobs SET detail='' WHERE id=%s",(row['id'],))
     db.close()

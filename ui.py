@@ -8,9 +8,11 @@ def jobs(db,form,field,h,args=None,form_data=None):
     from app import summary
     args=args or {}
     form_data=form_data or {}
+    now_dt=study_timer.now_ist()
     cfg=engine.effective_settings(db)
-    wstat=engine.worker_status(db)
-    today=study_timer.today_ist()
+    wstat=engine.worker_status(db,now=now_dt)
+    sync=engine.control_sync_status(db,now=now_dt)
+    today=now_dt.date()
     has_os=database.has_os_schema(db)
     count=db.execute("SELECT count(*) AS n FROM calls WHERE day=%s",(today,)).fetchone()['n']
     holds=db.execute("SELECT count(*) AS n FROM validation_holds WHERE day=%s",(today,)).fetchone()['n']
@@ -49,10 +51,15 @@ def jobs(db,form,field,h,args=None,form_data=None):
 
     route_summary=', '.join(f"{k.title()}→{cfg['route'][k]}" for k in engine.rules)
     outcome_note=f'<br><small>Outcomes: {succ_calls} succeeded, {fail_calls} failed' + (f', {holds} local validation hold(s) (0 provider calls used)' if holds else '') + '</small>' if (has_os or holds) else ''
+    ack_line=(
+        f'<br><span class="tag warn">Pending Mac worker acknowledgement (rev #{sync["requested_revision"]})</span> '
+        f'<small>New pause/cap applies before the next job claim; any in-flight call already running may finish.</small>'
+        if sync.get('pending_ack') else ''
+    )
 
     html=f"""<section class="tinted"><div class="split"><b>{h(status_label)}</b><div><b>{count} / {cfg['daily_limit']} provider invocations today (IST)</b>{outcome_note}</div></div>
-    <p>{badge} <small>Web v{h(engine.VERSION)} · {h(' · '.join(seen_bits))} · Effective worker routes: {h(route_summary)}</small></p>
-    <small>App cap limits model launches per IST day (not a dollar or token guarantee). Enabled queues send your source only to the requested provider; route mismatches pause for your approval.</small></section>"""
+    <p>{badge} <small>Web v{h(engine.VERSION)} · {h(' · '.join(seen_bits))} · Effective worker routes: {h(route_summary)}</small>{ack_line}</p>
+    <small>App cap limits model launches per IST day (not a dollar or token guarantee). Pausing holds new claims before each job while in-flight work may finish. Enabled queues send your source only to the requested provider; route mismatches pause for your approval.</small></section>"""
 
     selected_kind=form_data.get('kind','') if form_data.get('action')=='submit' else ''
     saved_source=form_data.get('source','') if form_data.get('action')=='submit' else ''

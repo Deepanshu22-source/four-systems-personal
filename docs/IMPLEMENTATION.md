@@ -1,55 +1,61 @@
-# Four Systems Personal AI OS — Implementation Plan & Completed Evidence Log
+# Four Systems Personal AI OS — Implementation & Verification Log
 
-## 1. Baseline Inspection (25 December 2026 · IST)
+## 1. Verified Git History vs. Unverified Remote Hosting State (25 December 2026 · IST)
 
-- **Repository & Branch State**
+- **Verified Local & Git Repository State**
   - Origin repository: `https://github.com/Deepanshu22-source/four-systems-personal`
-  - Baseline commit (`main` & live Vercel Production `dpl_5knBhvZnnwZKbqEGFqMDebBFyLCn`): `c1a321950c968647c2f6193cbdede9ff41b4804d`
-  - Upgrade working branch: `feat/personal-ai-os` (local-only commit; `origin/main`, live Vercel deployment, and live Supabase database remain untouched pending separate owner authorisation)
-- **Installed Local Tooling Verified**
-  - Python `3.13.7` virtualenv (`.venv`) with `psycopg 3.3.11` and `Pillow 13.0.0`
-  - Official Antigravity CLI: `agy 1.6.4` (`~/.local/bin/agy`) — verified flags `-p/--print`, `--output-format json`, `--mode plan`, `--sandbox`, `--settings <json>`, `--disable-slash-commands`, `--print-timeout`, `--json-schema`
-  - Media & PDF tools: `pdftotext` (`/opt/homebrew/bin/pdftotext`), `ffmpeg` (`/opt/homebrew/bin/ffmpeg`), disposable PostgreSQL 18 (`initdb`, `pg_ctl`)
-  - Optional tools absent on host: `codex` (ChatGPT CLI), `tesseract` (local OCR), `manim` (math scene animation) — dynamically detected and cleanly disabled/degraded without paid fallbacks
+  - Verified Git history on `main`:
+    - `c1a3219`: Post-audit hardening (`007_audit_hardening.sql`, IST date consistency, inline error preservation).
+    - `cfcb637`: Personal AI OS upgrade merged into `main` (`008_personal_os.sql`, `Today`, `Rules`, `omnibox.py`, `rules_engine.py`, `today_view.py`, multi-worker leases).
+    - Current local working tree on `main` (post-`cfcb637`): Implements all **7 post-review repairs** locally with `0` live AI calls, `0` pushes, and `0` production database/deployment changes.
+  - Installed local tooling verified on this Mac:
+    - Python `3.13.7` virtualenv (`.venv`) with `psycopg 3.3.11` and `Pillow 13.0.0`
+    - Official Antigravity CLI (`agy`)
+    - Local media & database test tools: `ffmpeg`, disposable PostgreSQL 18 (`initdb`, `pg_ctl`)
+    - Optional tools (`codex`, `pdftotext`, `tesseract`, `manim`) are dynamically detected at runtime and degrade cleanly without paid API fallbacks.
+
+- **Unverified Remote Hosting, Live Database & Billing State**
+  - Live Vercel production (`https://four-systems-personal.vercel.app`) redirects unauthenticated requests to `/login?next=/today`, which is expected; however, the **exact authenticated commit currently active on Vercel, live Supabase database migration status (`007` vs `008`), Mac `launchd` background scheduler state, and personal subscription/billing dashboards were intentionally left untouched and remain unverified** until the owner runs the local Mac verification checklist in `docs/RELEASE_AND_ROLLBACK.md`.
 
 ---
 
-## 2. Completed Phases & Verification Evidence
+## 2. Completed Phases & Post-Review Hardening (`cfcb637` + 7 Repairs)
 
-- [x] **Phase 1 · Baseline, Branch Isolation & Implementation Plan**
-  - *Changed files:* `docs/IMPLEMENTATION.md`
-  - *Verification:* Isolated onto `feat/personal-ai-os`; baseline `45/45` tests green; zero production mutations.
+- [x] **Core Personal AI OS (`008_personal_os.sql`, `Today`, `Rules`, `Study`, `Build`, `Create`, `Review`)**
+  - Additive RLS-protected tables (`sources`, `commands`, `schedule_slots`, `automation_rules`), renewable job leases (`FOR UPDATE SKIP LOCKED`), `UnknownOutcome` post-dispatch crash hold, prompt/source-version cache, English/Hinglish Omnibox planner, staged-hint Study tutor, fixed-command Build test runner, Roman Hinglish Create storyboard renderer + JSON/CSV analytics, and Chief-of-Staff weekly review deduplication.
 
-- [x] **Phase 2 · Additive Migration `008`, Leases, Provider Modes & Production-Refusal Test Guards**
-  - *Changed files:* `supabase/migrations/008_personal_os.sql`, `database.py`, `setup_db.py`, `transfer.py`, `rules_engine.py`, `engine.py`, `manage.py`, `test_project.py`, `pg_checks.py`
-  - *Working capabilities:* 4 new RLS-protected tables (`sources`, `commands`, `schedule_slots`, `automation_rules`), additive columns on `jobs`, `calls`, `cards`, `quizzes`, `attempts`, `work`, `goals`, `reviews`; backward-compatible `has_os_schema(db)` detection so pre-`008` databases never error; `assert_disposable_test_params()` refusing `.supabase.com` / non-loopback hosts; 3 modes (`local_only` default on fresh install, `antigravity_only`, `custom`); `FOR UPDATE SKIP LOCKED` renewable leases (`lease_owner`, `lease_expires_at`); post-dispatch crash `UnknownOutcome` hold; prompt/source-version local cache (`0` launches spent on cache hits); and `manage.py smoke-test` dry-run / 1-job owner check.
+- [x] **Repair 1 · Effective Web Pause, Launch Caps & Separate Worker Heartbeats**
+  - *Files:* `engine.py`, `app.py`, `manage.py`, `today_view.py`, `ui.py`, `pg_checks.py`
+  - *Behaviour:* Owner-desired settings save to `web_state['owner_controls']` with an incrementing `revision`, never touching `web_state['worker_status']` or `last_seen_at`. Only real Mac worker polls (`engine.step`) update `last_seen_at` and `ack_control_revision`. The Mac worker re-reads `owner_controls` before every job claim (including subsequent jobs in a single poll), holds dispatch if either local or cloud pause is active or if controls cannot be read, enforces the lower daily cap (including `0`), never allows remote settings to enable a locally disabled module or provider, and displays requested controls, worker-applied controls, pending acknowledgement, and the in-flight completion note separately.
 
-- [x] **Phase 3 · `Today` Home Screen, English/Hinglish Omnibox Planner, Activity Timeline & `Rules` Engine**
-  - *Changed files:* `omnibox.py`, `today_view.py`, `web_auth.py`, `style.css`, `app.py`, `wsgi.py`, `test_omnibox.py`, `pg_checks.py`
-  - *Working routes:* `/`, `/today`, `/rules`, `/login`, `/logout`, `/save` (both URL-encoded and stdlib `multipart/form-data` private file uploads)
-  - *Verification:* `DBMS Week 3 SQL joins` single-command test passed (`1` deduplicated source, `30m` SQL practice + `15m` Hinglish reel review slots booked while worker asleep, `0` unrelated Build jobs, optional exam-app suggestion shown separately, duplicate submission idempotency, conflict-free alternative slot suggestion without moving existing commitments, missing-notes recovery, follow-up topic memory, and partial-failure single-step retry).
+- [x] **Repair 2 · Existing `007` → `008` Database Upgrade & `dbcheck` Schema Completeness Audit**
+  - *Files:* `setup_db.py`, `database.py`, `manage.py`, `pg_checks.py`
+  - *Behaviour:* Fixed tuple indexing (`fetchone()[0]`) and wrapped `setup_db.migrate` in an atomic transaction so mid-migration failures roll back cleanly while preserving all `007` rows and IDs. Added `database.audit_schema` and `manage.run_dbcheck` so `python3 manage.py dbcheck` explicitly verifies all 22 tables and required OS columns and refuses to report `Database ready.` on an incomplete pre-`008` schema.
 
-- [x] **Phase 4 · Upgraded `Study` Personal Tutor & `Review` Chief of Staff**
-  - *Changed files:* `contracts.py`, `practice_paper.py`, `workflows.py`, `calendar_ics.py`, `ui.py`, `app.py`, `wsgi.py`, `test_workflows.py`, `pg_checks.py`
-  - *Working routes:* `/study`, `/review`, `/jobs`, `/goals.ics`
-  - *Verification:* Safe >24k lecture splitting without lost sections, staged-hint Learning Mode (`Hint stage 1`, `Hint stage 2`, own attempt first), per-item card & MCQ draft approval, repeat-mistake `miss_count` priority boost, subject-level weekly stats with `<5` attempts small-sample guard & `<=1` reel suggestion, local daily agenda with reorder & 45m focus block protection, 6-state goals, `Merge / Keep / Defer / Skip` review preview, double-run Sunday review deduplication (`1` scheduled job, `0` duplicate goals, `manual` vs `accepted_ai` origin labels), and `TZID=Asia/Kolkata` timed slot + goal `.ics` export.
+- [x] **Repair 3 · Enforced Automation Rule Switches Across Automatic Triggers**
+  - *Files:* `rules_engine.py`, `engine.py`, `app.py`, `omnibox.py`, `today_view.py`, `pg_checks.py`
+  - *Behaviour:* Shared eligibility helpers govern both `--dry-run` / `/rules?dry_run=1` previews and live execution. Disabling `inbox_lecture`, `feature_or_failure`, `concept_to_reel`, `sunday_6pm_review`, `published_48h_metrics`, `repeat_mistake`, `morning_7am_plan`, or `evening_9pm_checkin` prevents automatic side effects (leaving `inbox/` files unconsumed and weekly `ticks` unreserved so Monday catch-up runs once after re-enabling), while keeping explicit manual user actions active and clearly scoped on `/rules`.
 
-- [x] **Phase 5 · Upgraded `Build` Dev Assistant & `Create` Content Factory**
-  - *Changed files:* `git_inspect.py`, `movie.py`, `analytics.py`, `app.py`, `wsgi.py`, `test_analytics.py`, `pg_checks.py`
-  - *Working routes:* `/build`, `/create`, `/media/job-<id>/<asset>`
-  - *Verification:* `exam_retry_missed` fixture (`True`, `False`, `None`, missing key, empty, perfect score); owner-configured fixed local test runner (`shell=False`, shell-operator blocking, commit/exit-code/time capture, failed-test `Shipped` block, 1-draft diagnostic loop guard); Create duration/language controls, private authenticated `/media/...` preview, local MP4/SRT re-render with `0` AI calls, 48h post-publish metrics reminder, JSON + CSV analytics import, `"Already imported"` no-ops, side-by-side conflict comparison (`Keep recorded` vs `Replace`), share/follow conversion per 1,000 views, and observation-window comparisons.
+- [x] **Repair 4 · Isolated Single-Job Owner Smoke Test (`manage.py smoke-test`)**
+  - *Files:* `engine.py`, `manage.py`, `pg_checks.py`
+  - *Behaviour:* Dry-run (`manage.py smoke-test`) is 100% read-only (`0` writes, `0` launches). Live execution (`--execute --confirmed`) acquires worker file + DB advisory locks, creates an isolated smoke job identity (`owner-smoke-test:<uuid>`), checks effective pause/cap/module/route/cache rules, skips `scan()`, `routine()`, and all pre-existing user jobs (even with identical text), and reports its own `Smoke launch delta` (`0` or `1`) separately from the daily launch counter.
 
-- [x] **Phase 6 · Five Required Synthetic Demonstrations, Multi-Viewport Browser Audit & Release Guide**
-  - *Changed files:* `docs/RELEASE_AND_ROLLBACK.md`, `docs/IMPLEMENTATION.md`
-  - *Verification commands & actual results:*
-    - `python3 -m unittest -v` → **`31 / 31` passed (`0` live AI calls)**
-    - `python3 local_tests.py` → **`24 / 24` passed on disposable PostgreSQL 18 cluster + `Private schema access checks passed`**
-    - All **5 required synthetic demonstration scenarios** executed end-to-end with real FFmpeg `720x1280` `storyboard.mp4` rendering and `0` live AI calls.
-    - Live browser responsive & accessibility audit across all **8 routes × 4 viewports (`360px`, `390px`, `768px`, `1440px` = 32 checks)**: **`0` horizontal overflow**, visible green `:focus-visible` keyboard Tab traversal, inline error + `PRESERVED_TOKEN` input retention on `/create`, and all **`146` checklist items** preserved on `/tasks`.
+- [x] **Repair 5 · Preserved Private Notes & Command Identity Through `Today` `Preview → Confirm`**
+  - *Files:* `omnibox.py`, `today_view.py`, `app.py`, `pg_checks.py`
+  - *Behaviour:* `Preview` spends `0` AI launches, creates `0` active schedule slots, stores private draft notes server-side in `web_state['command_preview_draft:<id>']` (never in hidden HTML fields or URLs), and renders an authenticated `omnibox_confirm` form by `(id, revision)`. Confirming transitions the same command ID to `Active` (or `NeedsInput` when notes are genuinely absent), preserves the previewed absolute `Asia/Kolkata` slot timestamps across midnight (or asks for a fresh preview if the slot already passed), re-checks slot conflicts, handles refresh/double-click idempotently, and expires abandoned >24h previews safely.
+
+- [x] **Repair 6 · Saved Draft Export PostgreSQL Query (`manage.py export`)**
+  - *Files:* `manage.py`, `pg_checks.py`
+  - *Behaviour:* Replaced invalid double-quoted empty identifier `result!=""` with parameterized `result<>%s` (`""`), verified re-export of Study samples and Create storyboards/SRT/PNG/MP4 with `0` provider calls, and verified clean failure messages for empty results and missing IDs.
+
+- [x] **Repair 7 · Small Time-Budget Cap & Visible Deferral (`total planned minutes <= available minutes`)**
+  - *Files:* `omnibox.py`, `today_view.py`, `app.py`, `test_omnibox.py`, `pg_checks.py`
+  - *Behaviour:* Enforces `sum(duration_minutes) <= budget_minutes` across all combined plans (`10, 15, 20, 25, 30, 45, 60` minutes). Keeps `30m + 15m` for `45m`, fits `15m + 10m` / `20m + 10m` / `40m + 20m` for `25m` / `30m` / `60m`, and for budgets `< 25m` books a single slot `<= budget_minutes`, visibly defers the second task, and lets the owner choose or switch between Study practice and Reel review without overbooking.
 
 ---
 
-## 3. Open / Manual Release Boundaries
+## 3. Automated Test Results (Disposable Loopback Only · `0` Live Provider Calls)
 
-- **Production database & Vercel deployment untouched:** Per owner instructions, `008_personal_os.sql` has **not** been applied to live Supabase and `feat/personal-ai-os` has **not** been merged/pushed to `origin/main` yet. Follow `docs/RELEASE_AND_ROLLBACK.md` when ready to authorise release.
-- **Optional host tools not installed locally:** `codex` CLI, `tesseract` OCR, and `manim` are not installed on this Mac; all three are optional and gracefully disabled/fallback-protected.
+- `python3 -m unittest -v` → **`32 / 32` unit tests passed (`0` live AI calls)**
+- `python3 local_tests.py` → **`31 / 31` PostgreSQL 18 integration tests passed** (including real populated `007` → `008` upgrade, rollback on simulated failure, fresh setup, and `Private schema access checks passed`)
+- Submitted web forms on `/today` (`Preview → Confirm` with notes and small-budget choice) and `/rules` (pause, `0` cap, acknowledgement banner, rule switches, dry-run) verified in a real browser including mobile viewport on a disposable loopback server.

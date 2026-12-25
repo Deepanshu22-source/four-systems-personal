@@ -12,6 +12,47 @@ TABLES=(
 )
 AUTH_TABLES=('web_sessions','login_attempts','web_state')
 ROLE='four_systems_app'
+REQUIRED_OS_COLUMNS={
+    'sources':('id','fingerprint','course','week_label','lecture_title','source_kind','content','sections','version','created_at'),
+    'commands':('id','idempotency_key','raw_input','parsed_plan','source_id','active_topic','state','summary','created_at','updated_at'),
+    'schedule_slots':('id','command_id','work_id','source_id','slot_kind','title','starts_at','duration_minutes','status','created_at'),
+    'automation_rules':('rule_key','title','trigger_desc','conditions','action_desc','destination','enabled','last_run_at','last_outcome'),
+    'jobs':('command_id','source_id','config_version','prompt_cache_key','lease_owner','lease_expires_at','dispatch_uncertain','requested_provider','executed_provider','route_approved'),
+    'calls':('outcome',),
+    'cards':('course','week_label','lecture_title','source_id','source_job','hint','card_kind','miss_count','last_misconception'),
+    'quizzes':('course','source_id','source_job'),
+    'attempts':('score_origin','own_attempt'),
+    'work':('post_id','source_job','command_id','source_id','published_at','metrics_due_at','meta'),
+    'goals':('priority','goal_status','first_action','estimated_minutes','finish_condition','agenda_order'),
+    'reviews':('period_start','period_end','origin'),
+    'web_state':('key','payload','updated_at'),
+}
+
+def audit_schema(db):
+    """Explicitly verify that all required Personal AI OS tables and columns exist."""
+    present_tables=[]
+    missing_tables=[]
+    for t in TABLES+AUTH_TABLES:
+        row=db.execute('SELECT to_regclass(%s) AS r',(f'four_systems.{t}',)).fetchone()
+        if row and row['r']:
+            present_tables.append(t)
+        else:
+            missing_tables.append(t)
+    col_rows=db.execute(
+        "SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='four_systems'"
+    ).fetchall()
+    have_cols={(r['table_name'],r['column_name']) for r in col_rows}
+    missing_columns=[]
+    for t,cols in REQUIRED_OS_COLUMNS.items():
+        for c in cols:
+            if (t,c) not in have_cols:
+                missing_columns.append(f'{t}.{c}')
+    return dict(
+        ready=(not missing_tables and not missing_columns),
+        present_tables=present_tables,
+        missing_tables=missing_tables,
+        missing_columns=missing_columns,
+    )
 
 def is_cloud():
     return bool(os.environ.get('VERCEL') or os.environ.get('FOUR_SYSTEMS_CLOUD'))

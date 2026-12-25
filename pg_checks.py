@@ -1088,6 +1088,831 @@ class AutomationTests(unittest.TestCase):
                 today_offline=app.render(self.db,'today',{})
                 self.assertIn('AI paused',today_offline)
 
+    def test_repair1_web_pause_launch_limits_and_between_job_hold(self):
+        import study_timer
+        from psycopg.types.json import Jsonb
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        # Local Mac settings: Study + Create enabled on agy, unpaused, daily_limit=4
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',
+            paused=False,
+            enable=['study','create'],
+            daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        with self.db.transaction():
+            j1=engine.put(self.db,'study','Repair1 J1',(SOURCE/'examples/study.txt').read_text(),key='r1-j1')
+
+        # 1. Exact reproduction: Save Global Pause + daily_limit=0 via cloud branch of app.save
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T10:00:00+05:30')):
+                with self.db.transaction():
+                    app.save(self.db,dict(
+                        action='save_mode_controls',
+                        mode='antigravity_only',
+                        paused='1',
+                        daily_limit='0',
+                        daily_budget_minutes='90',
+                        quiet_hours='23:00-06:30',
+                        enable_kinds=['study','create'],
+                    ))
+                cloud_eff=engine.effective_settings(self.db)
+                self.assertTrue(cloud_eff['paused'])
+                self.assertEqual(cloud_eff['daily_limit'],0)
+                # Saving web settings must NOT fake a worker poll / last_seen_at!
+                w_before=engine.worker_status(self.db,now='2026-12-25T10:00:00+05:30')
+                self.assertEqual(w_before['last_seen_at'],'')
+                rules_pending_html=app.render(self.db,'rules',{})
+                self.assertIn('Requested controls',rules_pending_html)
+                self.assertIn('Pending Mac worker acknowledgement',rules_pending_html)
+                self.assertIn('in-flight',rules_pending_html.lower())
+
+        # Local note editing & scheduling remain available while AI dispatch is held
+        with self.db.transaction():
+            app.save(self.db,dict(action='card',topic='DBMS · Hold Test',question='Does local editing work?',answer='Yes',notes='Local note'))
+            app.save(self.db,dict(action='protect_focus',focus_title='Local Focus Slot'))
+        self.assertEqual(self.one("SELECT count(*) FROM cards WHERE topic='DBMS · Hold Test'"),1)
+        self.assertEqual(self.one("SELECT count(*) FROM schedule_slots WHERE slot_kind='focus'"),1)
+
+        # Both together (pause=True, cap=0): Mac worker poll must make 0 launches and acknowledge controls
+        launches=[]
+        engine.step(self.db,lambda prov,_: (launches.append(prov),contracts.example('study'))[1],now='2026-12-25T10:05:00+05:30')
+        self.assertEqual(launches,[])
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(j1,)).fetchone()['state'],'Queued')
+        w_after=engine.worker_status(self.db,now='2026-12-25T10:05:00+05:30')
+        self.assertNotEqual(w_after['last_seen_at'],'')
+        self.assertTrue(w_after['payload']['paused'])
+        self.assertEqual(w_after['payload']['daily_limit'],0)
+
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T10:06:00+05:30')):
+                rules_acked_html=app.render(self.db,'rules',{})
+                self.assertIn('Applied on Mac worker',rules_acked_html)
+                self.assertNotIn('Pending Mac worker acknowledgement',rules_acked_html)
+
+        # 2. Cloud pause alone (paused=True, daily_limit=4) -> 0 launches
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='antigravity_only',paused='1',
+                    daily_limit='4',daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study','create'],
+                ))
+        engine.step(self.db,lambda *_: self.fail('Cloud pause alone must hold dispatch'),now='2026-12-25T10:10:00+05:30')
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+
+        # 3. Cloud cap zero alone (paused=False, daily_limit=0) -> 0 launches
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='antigravity_only',paused='0',
+                    daily_limit='0',daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study','create'],
+                ))
+        engine.step(self.db,lambda *_: self.fail('Cloud cap 0 alone must hold dispatch'),now='2026-12-25T10:15:00+05:30')
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+
+        # 4. Local pause + remote resume (paused=True locally, paused=False & cap=4 remotely) -> stays paused!
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=True,enable=['study'],daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='custom',paused='0',
+                    daily_limit='4',daily_budget_minutes='90',quiet_hours='23:00-06:30',
+                    enable_kinds=['study','build','create'],route_build='codex',
+                ))
+        engine.step(self.db,lambda *_: self.fail('Remote resume must not override local pause'),now='2026-12-25T10:20:00+05:30')
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+
+        # 5. Remote cannot grant access to a module ('build') or provider ('codex') disabled locally
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=False,enable=['study'],daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        with self.db.transaction():
+            jb=engine.put(self.db,'build','Repair1 Build',(SOURCE/'examples/build.txt').read_text(),key='r1-build',requested_provider='codex')
+            # Cancel j1 temporarily so only jb is queued
+            self.db.execute("UPDATE jobs SET state='Cancelled' WHERE id=%s",(j1,))
+        engine.step(self.db,lambda *_: self.fail('Locally disabled build module must never be enabled remotely'),now='2026-12-25T10:25:00+05:30')
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(jb,)).fetchone()['state'],'Queued')
+        with self.db.transaction():
+            self.db.execute("UPDATE jobs SET state='Cancelled' WHERE id=%s",(jb,))
+
+        # 6. Stale worker + pending acknowledgement rendered clearly
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T11:30:00+05:30')):
+                with self.db.transaction():
+                    app.save(self.db,dict(
+                        action='save_mode_controls',mode='antigravity_only',paused='0',
+                        daily_limit='4',daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study','create'],
+                    ))
+                stale_rules=app.render(self.db,'rules',{})
+                self.assertIn('Pending Mac worker acknowledgement',stale_rules)
+                self.assertIn('overdue',stale_rules.lower())
+
+        # 7. Corrupt / unreadable owner controls must fail closed (hold dispatch)
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=False,enable=['study','create'],daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        with self.db.transaction():
+            j_hold=engine.put(self.db,'study','Repair1 Corrupt Hold',(SOURCE/'examples/study.txt').read_text(),key='r1-corrupt')
+            self.db.execute(
+                "UPDATE web_state SET payload=%s WHERE key='owner_controls'",
+                (Jsonb({'paused':'not-a-bool','daily_limit':'invalid'}),),
+            )
+        engine.step(self.db,lambda *_: self.fail('Corrupt owner_controls must fail closed'),now='2026-12-25T11:35:00+05:30')
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(j_hold,)).fetchone()['state'],'Queued')
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+
+        # 8. Cloud pause saved BETWEEN two queued jobs in a single worker poll:
+        # Job A (in-flight) finishes as Draft (1 call), Job B stays Queued (0 extra calls)!
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='antigravity_only',paused='0',
+                    daily_limit='4',daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study','create'],
+                ))
+                j_second=engine.put(self.db,'create','Repair1 Second Job',(SOURCE/'examples/create.txt').read_text(),key='r1-second')
+
+        between_calls=[]
+        def mid_poll_pause_gen(prov, prompt):
+            between_calls.append(prov)
+            # While Job A is executing, owner taps Global Pause on phone!
+            with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+                with self.db.transaction():
+                    app.save(self.db,dict(
+                        action='save_mode_controls',mode='antigravity_only',paused='1',
+                        daily_limit='4',daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study','create'],
+                    ))
+            return contracts.example('study')
+
+        engine.step(self.db,mid_poll_pause_gen,now='2026-12-25T11:40:00+05:30')
+        self.assertEqual(len(between_calls),1)
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),1)
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(j_hold,)).fetchone()['state'],'Draft')
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(j_second,)).fetchone()['state'],'Queued')
+
+    def test_repair2_existing_007_to_008_upgrade_rollback_fresh_and_dbcheck(self):
+        import secrets, socket, psycopg, setup_db, database, manage
+        from psycopg import sql
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            adminpw=secrets.token_urlsafe(24)
+            pwfile=base/'pass'
+            pwfile.write_text(adminpw+'\n')
+            with socket.socket() as probe:
+                probe.bind(('127.0.0.1',0))
+                port=probe.getsockname()[1]
+            datadir=str(base/'pg007')
+            subprocess.run(['initdb','-U','postgres','-D',datadir,'-A','scram-sha-256','--pwfile='+str(pwfile),'--no-locale','-E','UTF8'],check=True,stdout=subprocess.DEVNULL)
+            pg=['pg_ctl','-D',datadir]
+            subprocess.run(pg+['-o',f"-c unix_socket_directories='' -h 127.0.0.1 -p {port}",'-l',str(base/'pg.log'),'start'],check=True)
+            try:
+                admin=dict(host='127.0.0.1',port=port,user='postgres',password=adminpw,dbname='postgres',sslmode='disable')
+                app_pw=secrets.token_urlsafe(30)
+                # 1. Provision ONLY migrations 001 through 007 on the default 'postgres' database
+                with psycopg.connect(**admin) as owner:
+                    owner.execute('CREATE ROLE anon')
+                    owner.execute('CREATE ROLE authenticated')
+                    verifier=owner.pgconn.encrypt_password(app_pw.encode(),database.ROLE.encode(),b'scram-sha-256').decode()
+                    owner.execute(sql.SQL('CREATE ROLE four_systems_app LOGIN PASSWORD {}').format(sql.Literal(verifier)))
+                    for mpath in setup_db.migration_files():
+                        if mpath.name<'008_':
+                            owner.execute(mpath.read_text(),prepare=False)
+
+                app_params=dict(admin,user=database.ROLE,password=app_pw)
+                with database.session(app_params) as db007:
+                    # Populate 007 database with cards, goals, work, checklist, and jobs
+                    with db007.transaction():
+                        cid=db007.execute(
+                            "INSERT INTO cards(topic,notes,question,answer,due) VALUES('DBMS 007','Legacy note','What is 3NF?','No transitive dependency','2026-12-25') RETURNING id"
+                        ).fetchone()['id']
+                        gid=db007.execute(
+                            "INSERT INTO goals(title,updated,priority) VALUES('Preserve 007 goal','2026-12-25',1) RETURNING id"
+                        ).fetchone()['id']
+                        wid=db007.execute(
+                            "INSERT INTO work(title,brief,stage,evidence,next_step,views,saves,post_id,updated,created,kind) "
+                            "VALUES('Legacy Reel','Brief','Script','','Record','','','legacy-01','2026-12-25','2026-12-25','create') RETURNING id"
+                        ).fetchone()['id']
+                        db007.execute("INSERT INTO checks(task) VALUES('A01'),('B02')")
+                        jid=db007.execute(
+                            "INSERT INTO jobs(kind,label,fingerprint,source,state,provider,requested_provider,executed_provider,route_approved,result,created,demo) "
+                            "VALUES('study','Legacy job','fp-legacy-007','Legacy source','Queued','agy','agy','',0,'','2026-12-25',0) RETURNING id"
+                        ).fetchone()['id']
+
+                # 2. Simulated mid-migration failure must roll back completely without leaving partial 008 tables
+                real_files=setup_db.migration_files()
+                broken_008=base/'008_personal_os.sql'
+                broken_008.write_text(
+                    (SOURCE/'supabase/migrations/008_personal_os.sql').read_text()
+                    + '\nSELECT * FROM nonexistent_table_forcing_rollback;\n'
+                )
+                broken_list=[broken_008 if p.name=='008_personal_os.sql' else p for p in real_files]
+                with patch.object(setup_db,'migration_files',return_value=broken_list):
+                    with self.assertRaises(psycopg.Error):
+                        setup_db.migrate(admin)
+                with database.session(app_params) as db007_check:
+                    self.assertFalse(database.has_os_schema(db007_check))
+                    # Before 008: dbcheck MUST explicitly flag missing OS tables/columns and NOT report unconditional ready
+                    audit_before,report_before=manage.run_dbcheck(db007_check)
+                    self.assertFalse(audit_before['ready'])
+                    self.assertIn('sources',audit_before['missing_tables'])
+                    self.assertIn('commands',audit_before['missing_tables'])
+                    self.assertIn('jobs.command_id',audit_before['missing_columns'])
+                    self.assertNotIn('Database ready.',report_before)
+                    self.assertIn('Missing required OS tables',report_before)
+                    self.assertIn('Missing required OS columns',report_before)
+
+                # 4. Real 007 -> 008 migration returns ['008_personal_os.sql'], and second invocation returns []
+                applied_first=setup_db.migrate(admin)
+                self.assertEqual(applied_first,['008_personal_os.sql'])
+                applied_second=setup_db.migrate(admin)
+                self.assertEqual(applied_second,[])
+
+                # 5. Verify all original IDs and rows survived, and dbcheck now explicitly confirms OS tables & columns
+                with database.session(app_params) as db008:
+                    self.assertEqual(db008.execute('SELECT id,topic,course FROM cards WHERE id=%s',(cid,)).fetchone(),{'id':cid,'topic':'DBMS 007','course':''})
+                    self.assertEqual(db008.execute('SELECT id,title,goal_status FROM goals WHERE id=%s',(gid,)).fetchone(),{'id':gid,'title':'Preserve 007 goal','goal_status':'Planned'})
+                    self.assertEqual(db008.execute('SELECT id,title,meta FROM work WHERE id=%s',(wid,)).fetchone(),{'id':wid,'title':'Legacy Reel','meta':{}})
+                    self.assertEqual({r['task'] for r in db008.execute('SELECT task FROM checks').fetchall()},{'A01','B02'})
+                    self.assertEqual(db008.execute('SELECT id,state,command_id FROM jobs WHERE id=%s',(jid,)).fetchone(),{'id':jid,'state':'Queued','command_id':None})
+
+                    audit_after,report_after=manage.run_dbcheck(db008)
+                    self.assertTrue(audit_after['ready'])
+                    self.assertEqual(audit_after['missing_tables'],[])
+                    self.assertEqual(audit_after['missing_columns'],[])
+                    self.assertIn('all required OS tables and columns exist',report_after)
+                    self.assertIn('Database ready.',report_after)
+            finally:
+                subprocess.run(pg+['-m','fast','stop'],check=True)
+
+        # 6. Fresh setup test via setup_db.provision on a brand-new cluster
+        with tempfile.TemporaryDirectory() as tmp2:
+            b2=Path(tmp2)
+            pw2=secrets.token_urlsafe(24)
+            (b2/'pass').write_text(pw2+'\n')
+            with socket.socket() as probe:
+                probe.bind(('127.0.0.1',0))
+                port2=probe.getsockname()[1]
+            d2=str(b2/'pgfresh')
+            subprocess.run(['initdb','-U','postgres','-D',d2,'-A','scram-sha-256','--pwfile='+str(b2/'pass'),'--no-locale','-E','UTF8'],check=True,stdout=subprocess.DEVNULL)
+            pg2=['pg_ctl','-D',d2]
+            subprocess.run(pg2+['-o',f"-c unix_socket_directories='' -h 127.0.0.1 -p {port2}",'-l',str(b2/'pg.log'),'start'],check=True)
+            try:
+                adm2=dict(host='127.0.0.1',port=port2,user='postgres',password=pw2,dbname='postgres',sslmode='disable')
+                with psycopg.connect(**adm2) as o2:
+                    o2.execute('CREATE ROLE anon')
+                    o2.execute('CREATE ROLE authenticated')
+                app_pw2=secrets.token_urlsafe(30)
+                setup_db.provision(adm2,app_pw2)
+                self.assertEqual(setup_db.migrate(adm2),[])
+                with database.session(dict(adm2,user=database.ROLE,password=app_pw2)) as dbfresh:
+                    aud_fresh,_=manage.run_dbcheck(dbfresh)
+                    self.assertTrue(aud_fresh['ready'])
+            finally:
+                subprocess.run(pg2+['-m','fast','stop'],check=True)
+
+    def test_repair3_automation_rule_switches_enforced_across_triggers_and_monday_catchup(self):
+        import datetime as dt, rules_engine, study_timer
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        cfg_active=dict(
+            mode='antigravity_only',
+            paused=False,
+            weekly=True,
+            enable=['study','build','create','review'],
+            daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+            quiet_hours='23:00-06:30',
+        )
+        (self.path/'settings.json').write_text(json.dumps(cfg_active))
+
+        # Disable automatic rules through app.save('toggle_rule')
+        with self.db.transaction():
+            rules_engine.ensure_rules(self.db)
+            for rkey in ('inbox_lecture','sunday_6pm_review','published_48h_metrics','repeat_mistake','concept_to_reel','feature_or_failure','morning_7am_plan','evening_9pm_checkin'):
+                app.save(self.db,dict(action='toggle_rule',rule_key=rkey,enabled='0'))
+
+        # Synthetic inbox files (>3 seconds old)
+        study_file=self.path/'inbox/study/week3_joins.txt'
+        study_file.write_text('A LEFT JOIN preserves all left rows even when right columns are NULL.')
+        os.utime(study_file,(1,1))
+        build_file=self.path/'inbox/build/patch.diff'
+        build_file.write_text('--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-x=1\n+x=2\n')
+        os.utime(build_file,(1,1))
+
+        # 1. Exact reproduction: scan + routine at Sunday 18:01 IST while rules are disabled
+        sun_1801=study_timer.parse_ts('2026-12-27T18:01:00+05:30')
+        dry_disabled=rules_engine.evaluate_periodic_rules(self.db,cfg_active,now=sun_1801,dry_run=True)
+        self.assertFalse(any('Sunday 18:00 IST review eligible' in x for x in dry_disabled))
+        self.assertFalse(any('week3_joins.txt' in x for x in dry_disabled))
+
+        with self.db.transaction():
+            engine.scan(self.db)
+            engine.routine(self.db,sun_1801,cfg_active)
+
+        # Must queue ZERO jobs, create ZERO sources, reserve ZERO weekly ticks, leave files untouched, and report Never run
+        self.assertTrue(study_file.exists())
+        self.assertEqual(self.one('SELECT count(*) FROM jobs'),0)
+        self.assertEqual(self.one('SELECT count(*) FROM sources'),0)
+        self.assertEqual(self.one('SELECT count(*) FROM ticks'),0)
+        outcomes={r['rule_key']:r['last_outcome'] for r in self.db.execute('SELECT rule_key,last_outcome FROM automation_rules').fetchall()}
+        self.assertEqual(outcomes['inbox_lecture'],'Never run')
+        self.assertEqual(outcomes['sunday_6pm_review'],'Never run')
+
+        # 2. Check other disabled toggles against their triggers while keeping explicit manual actions working:
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T14:00:00+05:30')):
+            with self.db.transaction():
+                # Publishing a reel manually succeeds, but disabled published_48h_metrics creates 0 metrics_48h slots!
+                c_url=app.save(self.db,dict(
+                    action='create',title='Disabled 48h Rule Reel',brief='Hook',stage='Published',
+                    evidence='Posted',next_step='',post_id='reel-rule-off-1',views='',saves='',
+                ))
+                off_work_id=int(c_url.split('id=')[1])
+                # Manual card save + manual grading works, but disabled repeat_mistake does NOT boost miss_count!
+                app.save(self.db,dict(action='card',course='DBMS',topic='DBMS · Joins',question='Q?',answer='A',notes='N'))
+                cid=self.db.execute('SELECT id FROM cards').fetchone()['id']
+                app.save(self.db,dict(action='grade',id=str(cid),grade='no',mistake='Forgot NULL rule'))
+                # Explicit manual job submission still works even when automatic inbox rules are disabled!
+                manual_jid=engine.put(self.db,'create','Manual reel','Manual brief text',key='manual-explicit-1')
+                self.db.execute("UPDATE jobs SET state='Cancelled' WHERE id=%s",(manual_jid,))
+
+            self.assertEqual(self.one("SELECT count(*) FROM schedule_slots WHERE slot_kind='metrics_48h'"),0)
+            self.assertEqual(self.db.execute('SELECT miss_count FROM cards WHERE id=%s',(cid,)).fetchone()['miss_count'],0)
+            # Disabled concept_to_reel suppresses automatic reel suggestion banner on /study
+            study_html_off=app.render(self.db,'study',{})
+            self.assertNotIn('1 teachable reel idea from your study log',study_html_off)
+            rules_html=app.render(self.db,'rules',{})
+            self.assertIn('Explicit manual actions',rules_html)
+
+        # 3. Re-enable rules: verify preview matches execution, Monday catch-up runs because Sunday tick wasn't consumed, and duplicate polls queue at most 1 job each!
+        with self.db.transaction():
+            for rkey in ('inbox_lecture','sunday_6pm_review','published_48h_metrics','repeat_mistake','concept_to_reel','morning_7am_plan'):
+                app.save(self.db,dict(action='toggle_rule',rule_key=rkey,enabled='1'))
+
+        mon_0900=study_timer.parse_ts('2026-12-28T09:00:00+05:30')
+        dry_enabled=rules_engine.evaluate_periodic_rules(self.db,cfg_active,now=mon_0900,dry_run=True)
+        self.assertTrue(any('Sunday 18:00 IST review eligible for week ending 2026-12-27' in x for x in dry_enabled))
+        self.assertTrue(any('week3_joins.txt' in x for x in dry_enabled))
+        # Dry-run must perform 0 writes
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE state='Queued'"),0)
+        self.assertEqual(self.one('SELECT count(*) FROM ticks'),0)
+
+        with self.db.transaction():
+            # First poll on Monday catch-up + duplicate poll right after
+            engine.scan(self.db)
+            engine.routine(self.db,mon_0900,cfg_active)
+            engine.scan(self.db)
+            engine.routine(self.db,study_timer.parse_ts('2026-12-28T09:15:00+05:30'),cfg_active)
+
+        # Expect exactly 1 Study job (from inbox/study), 0 Build jobs (feature_or_failure still disabled!), and 1 Review job (Monday catch-up)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='study' AND state='Queued'"),1)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='build' AND state='Queued'"),0)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='review' AND state='Queued'"),1)
+        self.assertEqual(self.one('SELECT count(*) FROM sources'),1)
+        self.assertEqual(self.one('SELECT count(*) FROM ticks'),1)
+
+        # Publishing a reel after re-enabling published_48h_metrics schedules 1 reminder slot (and re-saving creates 0 duplicates)
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-28T10:00:00+05:30')):
+            with self.db.transaction():
+                c2_url=app.save(self.db,dict(
+                    action='create',title='Enabled 48h Rule Reel',brief='Hook 2',stage='Published',
+                    evidence='Posted',next_step='',post_id='reel-rule-on-2',views='',saves='',
+                ))
+                on_work_id=int(c2_url.split('id=')[1])
+                app.save(self.db,dict(
+                    action='create',id=str(on_work_id),title='Enabled 48h Rule Reel',brief='Hook 2',stage='Published',
+                    evidence='Posted updated',next_step='',post_id='reel-rule-on-2',views='',saves='',
+                ))
+            self.assertEqual(self.one("SELECT count(*) FROM schedule_slots WHERE slot_kind='metrics_48h'"),1)
+
+    def test_repair4_isolated_single_job_smoke_test(self):
+        import io, contextlib, sys, database, manage, study_timer
+        # Non-transactional multi-connection check for real advisory-lock busy-worker guard; clean up via savepoint/rollback or isolated state.
+        sample_study=(SOURCE/'examples/study.txt').read_text().strip()
+        sample_create=(SOURCE/'examples/create.txt').read_text().strip()
+
+        # Seed 1 pre-existing daily call from earlier today + 1 pending Create job + 1 pending user Study job with identical text + 1 inbox file
+        inbox_f=self.path/'inbox/study/unwanted_during_smoke.txt'
+        inbox_f.write_text('Smoke test must never scan inbox folders.')
+        os.utime(inbox_f,(1,1))
+
+        with self.db.transaction():
+            prior_job=engine.put(self.db,'build','Earlier job',(SOURCE/'examples/build.txt').read_text(),key='r4-prior')
+            self.db.execute("UPDATE jobs SET state='Accepted' WHERE id=%s",(prior_job,))
+            self.db.execute("INSERT INTO calls(job,day,provider,outcome) VALUES(%s,%s,'agy','succeeded')",(prior_job,study_timer.today_ist().isoformat()))
+            pending_create=engine.put(self.db,'create','Pre-existing reel',sample_create,key='r4-pending-create')
+            identical_user_study=engine.queue(self.db,'study',sample_study,label='User Study with identical sample text')
+
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',
+            paused=False,
+            weekly=True,
+            enable=['study','create','review'],
+            daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+
+        # 1. Dry-run must be 100% side-effect free (0 jobs added, 0 calls added, 0 inbox scans)
+        jobs_before=self.one('SELECT count(*) FROM jobs')
+        calls_before=self.one('SELECT count(*) FROM calls')
+        dry_res,dry_out=manage.run_smoke_test_command(self.db,execute=False,confirmed=False,gen=lambda *_: self.fail('Dry run must never invoke provider'))
+        self.assertEqual(dry_res['launch_delta'],0)
+        self.assertEqual(self.one('SELECT count(*) FROM jobs'),jobs_before)
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),calls_before)
+        self.assertIn('Smoke launch delta: 0',dry_out)
+
+        # 2. Disabled study module -> 0 launches, 0 jobs added
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=False,enable=['create'],daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        dis_res,_=manage.run_smoke_test_command(self.db,execute=True,confirmed=True,gen=lambda *_: self.fail('Disabled module must not launch'))
+        self.assertEqual(dis_res['launch_delta'],0)
+        self.assertEqual(dis_res['state'],'Held')
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),calls_before)
+
+        # 3. Zero daily limit -> 0 launches, 0 jobs added
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=False,enable=['study','create'],daily_limit=0,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        zero_res,_=manage.run_smoke_test_command(self.db,execute=True,confirmed=True,gen=lambda *_: self.fail('Zero cap must not launch'))
+        self.assertEqual(zero_res['launch_delta'],0)
+        self.assertEqual(zero_res['state'],'Held')
+
+        # 4. Busy worker lock (simulated via worker.lock held by another process/descriptor) -> 0 launches
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=False,enable=['study','create'],daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        with patch.object(database,'exclusive',return_value=False):
+            busy_res,busy_out=manage.run_smoke_test_command(self.db,execute=True,confirmed=True,gen=lambda *_: self.fail('Busy worker must not launch'))
+        self.assertEqual(busy_res['launch_delta'],0)
+        self.assertEqual(busy_res['state'],'BusyWorker')
+        self.assertIn('Smoke launch delta: 0',busy_out)
+
+        # 5. Exact reproduction case: Study enabled, cap 4, pre-existing Create + identical-text Study queued + inbox file waiting.
+        # Must dispatch ONLY the new isolated smoke Study job (1 launch), leaving pending_create AND identical_user_study Queued, and skipping inbox!
+        invocations=[]
+        def fake_smoke_gen(prov, prompt):
+            invocations.append(prov)
+            return contracts.example('study')
+
+        live_res,live_out=manage.run_smoke_test_command(self.db,execute=True,confirmed=True,gen=fake_smoke_gen)
+        self.assertEqual(len(invocations),1)
+        self.assertEqual(live_res['launch_delta'],1)
+        self.assertEqual(live_res['daily_count_before'],1)
+        self.assertEqual(live_res['daily_count_after'],2)
+        self.assertEqual(live_res['state'],'Draft')
+        self.assertNotEqual(live_res['job_id'],identical_user_study)
+        self.assertNotEqual(live_res['job_id'],pending_create)
+        self.assertIn('Smoke launch delta: 1',live_out)
+        self.assertIn('Daily total',live_out)
+
+        # Pre-existing jobs and inbox file MUST remain completely untouched!
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(pending_create,)).fetchone()['state'],'Queued')
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(identical_user_study,)).fetchone()['state'],'Queued')
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE label LIKE 'Inbox %'"),0)
+
+        # 6. Second smoke-test run hits verified cache -> 0 new launches (launch_delta=0), still creates isolated Draft without touching user queue
+        cached_res,cached_out=manage.run_smoke_test_command(self.db,execute=True,confirmed=True,gen=lambda *_: self.fail('Cached smoke test must spend 0 launches'))
+        self.assertEqual(cached_res['launch_delta'],0)
+        self.assertTrue(cached_res['cached'])
+        self.assertEqual(cached_res['state'],'Draft')
+        self.assertEqual(cached_res['daily_count_before'],2)
+        self.assertEqual(cached_res['daily_count_after'],2)
+        self.assertIn('Smoke launch delta: 0',cached_out)
+
+        # 7. CLI entrypoint manage.main() smoke-test dry-run performs 0 writes and leaves pending_create Queued
+        class _NoClose:
+            def __init__(self, inner): self._inner=inner
+            def __getattr__(self, k): return getattr(self._inner, k)
+            def close(self): pass
+        buf=io.StringIO()
+        with patch.object(app,'connect',return_value=_NoClose(self.db)), patch.object(sys,'argv',['manage.py','smoke-test']), contextlib.redirect_stdout(buf):
+            manage.main()
+        self.assertIn('Smoke launch delta: 0',buf.getvalue())
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(pending_create,)).fetchone()['state'],'Queued')
+
+    def test_repair5_today_preview_confirm_preserves_notes_identity_uploads_and_time(self):
+        from html.parser import HTMLParser
+        import shutil, omnibox, study_timer
+        from test_pdf_pages import build_minimal_pdf
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        class _ConfirmFormParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.forms=[]
+                self._cur=None
+                self._btn=None
+            def handle_starttag(self, tag, attrs):
+                ad=dict(attrs)
+                if tag=='form':
+                    self._cur={'inputs':{},'buttons':[]}
+                elif self._cur is not None and tag=='input':
+                    if ad.get('name'):
+                        self._cur['inputs'][ad['name']]=ad.get('value','')
+                elif self._cur is not None and tag=='button':
+                    self._btn={'name':ad.get('name',''),'value':ad.get('value',''),'text':''}
+            def handle_data(self, data):
+                if self._btn is not None:
+                    self._btn['text']+=data
+            def handle_endtag(self, tag):
+                if tag=='button' and self._cur is not None and self._btn is not None:
+                    self._cur['buttons'].append(self._btn)
+                    self._btn=None
+                elif tag=='form' and self._cur is not None:
+                    self.forms.append(self._cur)
+                    self._cur=None
+
+        def extract_confirm_payload(html_text):
+            p=_ConfirmFormParser()
+            p.feed(html_text)
+            for f in p.forms:
+                for b in f['buttons']:
+                    if 'Confirm' in b['text'] and 'start plan' in b['text']:
+                        payload=dict(f['inputs'])
+                        if b['name']:
+                            payload[b['name']]=b['value']
+                        return payload
+            self.fail('Confirm & start plan form not found on /today')
+
+        dbms_cmd=(
+            'I finished DBMS Week 3 on SQL joins. Here are my notes. Record the lecture, prepare revision questions, '
+            'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on the mistake beginners make with LEFT JOIN. '
+            'I have 45 minutes tomorrow.'
+        )
+        dbms_notes='LEFT JOIN preserves all left rows even without any right match.'
+
+        # 1. Exact reproduction: Preview at 23:50 IST on 25 Dec (spends 0 calls, creates 0 active slots, leaks 0 private notes in HTML)
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T23:50:00+05:30')):
+            with self.db.transaction():
+                prev_url=app.save(self.db,dict(
+                    action='omnibox',
+                    command_text=dbms_cmd,
+                    notes_text=dbms_notes,
+                    submit_mode='preview',
+                ))
+            self.assertTrue(prev_url.startswith('/today#cmd-'))
+            self.assertEqual(self.one('SELECT count(*) FROM commands'),1)
+            self.assertEqual(self.one('SELECT count(*) FROM schedule_slots'),0)
+            self.assertEqual(self.one('SELECT count(*) FROM jobs'),0)
+            self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+
+            preview_html=app.render(self.db,'today',{})
+            # Private notes MUST NOT be embedded in hidden HTML inputs or URLs!
+            self.assertNotIn(dbms_notes,preview_html)
+            confirm_fields=extract_confirm_payload(preview_html)
+
+        # 2. Confirm AFTER midnight (00:05 IST on 26 Dec) using the exact rendered Confirm form fields!
+        # Previewed absolute time (2026-12-26 19:00–19:30 & 19:30–19:45 IST) must stay stable across midnight!
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T00:05:00+05:30')):
+            # Refreshing GET /today before confirming must also spend 0 calls and create 0 extra commands
+            _ = app.render(self.db,'today',{})
+            with self.db.transaction():
+                app.save(self.db,dict(confirm_fields))
+            # Double-clicking / resubmitting the exact same Confirm form must be an idempotent no-op!
+            with self.db.transaction():
+                app.save(self.db,dict(confirm_fields))
+
+        self.assertEqual(self.one('SELECT count(*) FROM commands'),1)
+        cmd1=self.db.execute('SELECT * FROM commands').fetchone()
+        self.assertEqual(cmd1['state'],'Active')
+        self.assertIsNotNone(cmd1['source_id'])
+        self.assertEqual(self.one('SELECT count(*) FROM sources'),1)
+        stored_src=self.db.execute('SELECT content FROM sources WHERE id=%s',(cmd1['source_id'],)).fetchone()
+        self.assertEqual(stored_src['content'],dbms_notes)
+
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='study'"),1)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='create'"),1)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='build'"),0)
+
+        booked_slots=app.rows(self.db,'SELECT slot_kind,starts_at,duration_minutes FROM schedule_slots ORDER BY starts_at')
+        self.assertEqual(len(booked_slots),2)
+        self.assertEqual(study_timer.format_ist(booked_slots[0]['starts_at']),'2026-12-26 19:00:00 IST')
+        self.assertEqual(booked_slots[0]['duration_minutes'],30)
+        self.assertEqual(study_timer.format_ist(booked_slots[1]['starts_at']),'2026-12-26 19:30:00 IST')
+        self.assertEqual(booked_slots[1]['duration_minutes'],15)
+
+        # 3. TXT file upload through Preview -> Confirm
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T10:00:00+05:30')):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='omnibox',
+                    command_text='I finished PDSA Week 2 on Merge Sort. Prepare revision questions and schedule practice tomorrow at 8 pm.',
+                    notes_text='',
+                    source_file_filename='mergesort.txt',
+                    source_file_bytes=b'Merge sort runs in O(n log n) time and O(n) auxiliary space.',
+                    submit_mode='preview',
+                ))
+            txt_confirm=extract_confirm_payload(app.render(self.db,'today',{}))
+            with self.db.transaction():
+                app.save(self.db,txt_confirm)
+        cmd2=self.db.execute('SELECT * FROM commands ORDER BY id DESC LIMIT 1').fetchone()
+        self.assertEqual(cmd2['state'],'Active')
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE command_id=%s" % cmd2['id']),1)
+
+        # 4. PDF file upload through Preview -> Confirm
+        pdf_bytes=build_minimal_pdf(['B+ tree leaf nodes are linked for fast range queries.'])
+        def fake_pdftotext_run(cmd_args,*a,**kw):
+            return subprocess.CompletedProcess(cmd_args,0,'B+ tree leaf nodes are linked for fast range queries.\f','')
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T10:15:00+05:30')):
+            if shutil.which('pdftotext'):
+                with self.db.transaction():
+                    app.save(self.db,dict(
+                        action='omnibox',
+                        command_text='I finished DBMS Week 4 on B+ Trees. Prepare revision questions.',
+                        notes_text='',
+                        source_file_filename='btree.pdf',
+                        source_file_bytes=pdf_bytes,
+                        submit_mode='preview',
+                    ))
+            else:
+                with patch.object(shutil,'which',side_effect=lambda x:'/usr/local/bin/pdftotext' if x=='pdftotext' else None), patch.object(subprocess,'run',side_effect=fake_pdftotext_run):
+                    with self.db.transaction():
+                        app.save(self.db,dict(
+                            action='omnibox',
+                            command_text='I finished DBMS Week 4 on B+ Trees. Prepare revision questions.',
+                            notes_text='',
+                            source_file_filename='btree.pdf',
+                            source_file_bytes=pdf_bytes,
+                            submit_mode='preview',
+                        ))
+            pdf_confirm=extract_confirm_payload(app.render(self.db,'today',{}))
+            with self.db.transaction():
+                app.save(self.db,pdf_confirm)
+        cmd3=self.db.execute('SELECT * FROM commands ORDER BY id DESC LIMIT 1').fetchone()
+        self.assertEqual(cmd3['state'],'Active')
+        src3=self.db.execute('SELECT source_kind,content FROM sources WHERE id=%s',(cmd3['source_id'],)).fetchone()
+        self.assertEqual(src3['source_kind'],'pdf')
+        self.assertIn('[Page 1]',src3['content'])
+
+        # 5. True missing notes through Preview -> Confirm keeps single command ID and transitions to NeedsInput
+        cmds_before_miss=self.one('SELECT count(*) FROM commands')
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T10:30:00+05:30')):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='omnibox',
+                    command_text='I finished BDM Week 1 on Balance Sheets. Here are my notes. Schedule practice tomorrow at 9 pm.',
+                    notes_text='',
+                    submit_mode='preview',
+                ))
+            miss_confirm=extract_confirm_payload(app.render(self.db,'today',{}))
+            with self.db.transaction():
+                app.save(self.db,miss_confirm)
+        self.assertEqual(self.one('SELECT count(*) FROM commands'),cmds_before_miss+1)
+        cmd_miss=self.db.execute('SELECT * FROM commands ORDER BY id DESC LIMIT 1').fetchone()
+        self.assertEqual(cmd_miss['state'],'NeedsInput')
+
+        # 6. Conflict recheck on Confirm + expired slot rejection + abandoned draft cleanup
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T11:00:00+05:30')):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='omnibox',
+                    command_text='I finished MAD Week 1 on HTTP REST. Prepare revision questions and schedule practice today at 5 pm.',
+                    notes_text='HTTP PUT is idempotent while POST is not guaranteed idempotent.',
+                    submit_mode='preview',
+                ))
+            mad_confirm=extract_confirm_payload(app.render(self.db,'today',{}))
+
+        # Confirming AFTER 5 pm (e.g. at 6 pm) must ask for a new preview because the previewed slot expired
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T18:00:00+05:30')):
+            with self.assertRaisesRegex(ValueError,'passed|preview'):
+                app.save(self.db,dict(mad_confirm))
+
+        # If a conflicting 5 pm slot is booked before 11:05 am confirm, Confirm rechecks conflicts without overwriting existing slot!
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T11:05:00+05:30')):
+            with self.db.transaction():
+                self.db.execute(
+                    "INSERT INTO schedule_slots(slot_kind,title,starts_at,duration_minutes,status,notes,created_at) "
+                    "VALUES('focus','Existing 5pm Focus','2026-12-26T17:00:00+05:30',30,'Planned','','2026-12-26T11:02:00+05:30')"
+                )
+                app.save(self.db,dict(mad_confirm))
+            cmd_mad=self.db.execute('SELECT * FROM commands ORDER BY id DESC LIMIT 1').fetchone()
+            self.assertIsNotNone((cmd_mad['parsed_plan'] or {}).get('conflict'))
+
+        # Abandoned preview older than 24h is safely expired and its private web_state draft deleted
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-24T08:00:00+05:30')):
+            with self.db.transaction():
+                ab_res=omnibox.submit_command(self.db,'Finished STATS Week 1 on Bayes theorem.',supplied_notes='PRIVATE_ABANDONED_NOTE_99',preview_only=True)
+        ab_cid=ab_res['command_id']
+        with self.db.transaction():
+            omnibox.cleanup_expired_previews(self.db,now='2026-12-26T12:00:00+05:30')
+        ab_cmd=self.db.execute('SELECT state FROM commands WHERE id=%s',(ab_cid,)).fetchone()
+        self.assertEqual(ab_cmd['state'],'Cancelled')
+        self.assertIsNone(self.db.execute('SELECT 1 FROM web_state WHERE key=%s',(f'command_preview_draft:{ab_cid}',)).fetchone())
+
+    def test_repair6_saved_draft_export_study_create_empty_and_missing(self):
+        import shutil, sys, manage
+        class _NoClose:
+            def __init__(self, inner): self._inner=inner
+            def __getattr__(self, k): return getattr(self._inner, k)
+            def close(self): pass
+
+        with self.db.transaction():
+            study_sample_id=engine.put(self.db,'study','Study sample',(SOURCE/'examples/study.txt').read_text(),demo=True)
+            create_job_id=engine.put(self.db,'create','Saved reel',(SOURCE/'examples/create.txt').read_text(),key='r6-create')
+            raw_create=json.dumps(contracts.validate('create',contracts.example('create'),(SOURCE/'examples/create.txt').read_text()),ensure_ascii=False)
+            self.db.execute("UPDATE jobs SET state='Draft',result=%s,detail='Previous export warning' WHERE id=%s",(raw_create,create_job_id))
+            empty_job_id=engine.put(self.db,'build','Empty queued',(SOURCE/'examples/build.txt').read_text(),key='r6-empty')
+
+        calls_before=self.one('SELECT count(*) FROM calls')
+        with patch.object(app,'connect',side_effect=lambda:_NoClose(self.db)), patch.object(providers,'generate',side_effect=AssertionError('Re-export must spend 0 provider calls')):
+            # 1. Valid Study sample export creates draft.txt & result.json
+            with patch.object(sys,'argv',['manage.py','export',str(study_sample_id)]):
+                manage.main()
+            sample_dir=self.path/f'outbox/sample-{study_sample_id}'
+            self.assertTrue((sample_dir/'draft.txt').is_file())
+            self.assertTrue((sample_dir/'result.json').is_file())
+
+            # 2. Saved Create draft export with --video renders SRT/scenes/PNG cards (and MP4 when ffmpeg is available) and clears stale detail
+            with patch.object(sys,'argv',['manage.py','export',str(create_job_id),'--video']):
+                manage.main()
+            create_dir=self.path/f'outbox/job-{create_job_id}'
+            self.assertTrue((create_dir/'draft.txt').is_file())
+            self.assertTrue((create_dir/'result.json').is_file())
+            self.assertTrue((create_dir/'subtitles.srt').is_file())
+            self.assertTrue((create_dir/'scenes.txt').is_file())
+            self.assertTrue((create_dir/'card-0.png').is_file())
+            if shutil.which('ffmpeg'):
+                self.assertTrue((create_dir/'storyboard.mp4').is_file())
+            self.assertEqual(self.db.execute('SELECT detail FROM jobs WHERE id=%s',(create_job_id,)).fetchone()['detail'],'')
+
+            # 3. Empty result job raises SystemExit cleanly (not SyntaxError)
+            with patch.object(sys,'argv',['manage.py','export',str(empty_job_id)]):
+                with self.assertRaises(SystemExit):
+                    manage.main()
+
+            # 4. Missing job ID raises SystemExit cleanly
+            with patch.object(sys,'argv',['manage.py','export','9999999']):
+                with self.assertRaises(SystemExit):
+                    manage.main()
+
+        # Re-export used ZERO provider calls
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),calls_before)
+
+    def test_repair7_small_time_budgets_visible_deferral_choice_and_conflict(self):
+        import omnibox, study_timer
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        notes='LEFT JOIN preserves all left rows even without any right match.'
+
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T16:00:00+05:30')):
+            # 1. Preview 15-minute budget, then Confirm choosing 'create' (Reel review today, Study practice visibly deferred)
+            cmd_15=(
+                'I finished DBMS Week 3 on SQL joins. Here are my notes. Record the lecture, prepare revision questions, '
+                'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on the mistake beginners make with LEFT JOIN. '
+                'I have 15 minutes tomorrow.'
+            )
+            with self.db.transaction():
+                res15=omnibox.submit_command(self.db,cmd_15,supplied_notes=notes,preview_only=True)
+            self.assertEqual(sum(s['duration_minutes'] for s in res15['plan']['planned_slots']),15)
+            self.assertTrue(res15['plan']['deferred_tasks'])
+            prev15_html=app.render(self.db,'today',{})
+            self.assertIn('15-minute budget choice',prev15_html)
+            self.assertIn('Deferred',prev15_html)
+
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='omnibox_confirm',
+                    id=str(res15['command_id']),
+                    revision=str(res15['plan']['preview_revision']),
+                    task_choice='create',
+                ))
+            slots_15=app.rows(self.db,'SELECT slot_kind,duration_minutes FROM schedule_slots WHERE command_id=%s',(res15['command_id'],))
+            self.assertEqual(slots_15,[{'slot_kind':'create','duration_minutes':15}])
+
+            # 2. Direct run with 20-minute budget colliding with existing 19:00 slot -> 20m total, conflict preserved, alternative books 20m (<=20m)
+            cmd_20=(
+                'I finished PDSA Week 2 on Merge Sort. Here are my notes. Prepare revision questions, '
+                'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on Merge Sort. '
+                'I have 20 minutes tomorrow.'
+            )
+            with self.db.transaction():
+                res20=omnibox.submit_command(self.db,' ' + cmd_20,supplied_notes='Merge sort runs in O(n log n) worst-case time.')
+            self.assertEqual(sum(s['duration_minutes'] for s in res20['plan']['planned_slots']),20)
+            self.assertIsNotNone(res20['plan']['conflict'])
+            self.assertTrue(res20['plan']['deferred_tasks'])
+
+            with self.db.transaction():
+                omnibox.accept_conflict_alternative(self.db,res20['command_id'])
+            slots_20=app.rows(self.db,'SELECT slot_kind,duration_minutes FROM schedule_slots WHERE command_id=%s',(res20['command_id'],))
+            self.assertEqual(slots_20,[{'slot_kind':'study','duration_minutes':20}])
+
+            # Switch focus on active 20m command from Study to Reel review via web action
+            with self.db.transaction():
+                app.save(self.db,dict(action='command_budget_choice',id=str(res20['command_id']),task_choice='create'))
+            slots_20_switched=app.rows(self.db,'SELECT slot_kind,duration_minutes FROM schedule_slots WHERE command_id=%s',(res20['command_id'],))
+            self.assertEqual(slots_20_switched,[{'slot_kind':'create','duration_minutes':20}])
+
+            today_after=app.render(self.db,'today',{})
+            self.assertIn('Deferred',today_after)
+
     def test_z_two_concurrent_workers_leases_cache_and_unknown_outcome_recovery(self):
         import threading, database
         # Runs last on the disposable cluster using two independent restricted connections to test real FOR UPDATE SKIP LOCKED!

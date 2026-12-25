@@ -70,6 +70,49 @@ class OmniboxUnitTests(unittest.TestCase):
         self.assertEqual(follow['reusable_source_id'], 11)
         self.assertEqual(follow['topic'], 'SQL joins')
 
+    def test_repair7_small_and_standard_time_budgets_and_conflict(self):
+        notes = 'LEFT JOIN preserves all left rows even without any right match.'
+        existing_conflict = [dict(
+            id=99,
+            title='Existing DBMS Quiz',
+            starts_at='2026-12-26T19:00:00+05:30',
+            duration_minutes=30,
+            status='Planned',
+        )]
+        for mins in (10, 15, 20, 25, 30, 45, 60):
+            cmd = (
+                f'I finished DBMS Week 3 on SQL joins. Here are my notes. Record the lecture, prepare revision questions, '
+                f'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on the mistake beginners make with LEFT JOIN. '
+                f'I have {mins} minutes tomorrow.'
+            )
+            plan = omnibox.parse_command(cmd, supplied_notes=notes, now='2026-12-25T15:00:00+05:30')
+            total_planned = sum(s['duration_minutes'] for s in plan['planned_slots'])
+            self.assertLessEqual(total_planned, mins, f'Overbooked {total_planned}m for {mins}m budget!')
+            self.assertEqual(total_planned, mins)
+            if mins < 25:
+                self.assertEqual(len(plan['planned_slots']), 1)
+                self.assertTrue(plan['deferred_tasks'])
+                self.assertTrue(plan['budget_choice_available'])
+            elif mins == 45:
+                self.assertEqual([s['duration_minutes'] for s in plan['planned_slots']], [30, 15])
+                self.assertEqual(plan['deferred_tasks'], [])
+            else:
+                self.assertEqual(len(plan['planned_slots']), 2)
+                self.assertEqual(plan['deferred_tasks'], [])
+
+        # Also test small budget (15m) colliding with an existing 7 pm calendar slot
+        conf_plan = omnibox.parse_command(
+            'I finished DBMS Week 3 on SQL joins. Here are my notes. Record the lecture, prepare revision questions, '
+            'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on LEFT JOIN. I have 15 minutes tomorrow.',
+            supplied_notes=notes,
+            now='2026-12-25T15:00:00+05:30',
+            existing_slots=existing_conflict,
+        )
+        self.assertEqual(sum(s['duration_minutes'] for s in conf_plan['planned_slots']), 15)
+        self.assertIsNotNone(conf_plan['conflict'])
+        self.assertEqual(conf_plan['conflict']['id'], 99)
+        self.assertNotEqual(conf_plan['conflict']['suggested_starts_ist'], '2026-12-26 19:00:00 IST')
+
 
 if __name__ == '__main__':
     unittest.main()

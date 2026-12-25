@@ -143,6 +143,16 @@ def save(db, data):
             preview_only=(data.get('submit_mode')=='preview'),
         )
         return f"/today#cmd-{res['command_id']}"
+    if action=='omnibox_confirm':
+        rev=int(data.get('revision') or 0)
+        res=omnibox.confirm_preview_command(
+            db,
+            ident,
+            rev,
+            use_suggested_slot=(data.get('use_suggested_slot')=='1'),
+            task_choice=data.get('task_choice',''),
+        )
+        return f"/today#cmd-{res['command_id']}"
     if action=='command_supply_notes':
         notes_txt=data.get('notes_text','')
         skind='notes'
@@ -153,6 +163,9 @@ def save(db, data):
         return f'/today#cmd-{ident}'
     if action=='command_accept_alt':
         omnibox.accept_conflict_alternative(db,ident)
+        return f'/today#cmd-{ident}'
+    if action=='command_budget_choice':
+        omnibox.switch_command_budget_choice(db,ident,required('task_choice'))
         return f'/today#cmd-{ident}'
     if action=='slot_status':
         st=required('status')
@@ -190,11 +203,12 @@ def save(db, data):
             cur=engine.settings()
             cur.update(mode=mode,paused=paused_flag,enable=en_list,route=routes,daily_limit=lim,daily_budget_minutes=bud,quiet_hours=qh)
             saved=engine.save_settings(cur)
-            engine.record_worker_heartbeat(db,saved)
+            if engine._has_web_state(db):
+                engine.save_owner_controls(db,saved,source='local_web')
         else:
-            cur_eff=engine.effective_settings(db)
-            cur_eff.update(mode=mode,paused=paused_flag,enable=en_list,route=routes,daily_limit=lim,daily_budget_minutes=bud,quiet_hours=qh)
-            engine.record_worker_heartbeat(db,cur_eff)
+            req_cfg=engine.requested_settings(db)
+            req_cfg.update(mode=mode,paused=paused_flag,enable=en_list,route=routes,daily_limit=lim,daily_budget_minutes=bud,quiet_hours=qh)
+            engine.save_owner_controls(db,req_cfg,source='cloud_web')
         return '/rules'
     if action=='check':
         key=required('task')
@@ -305,7 +319,7 @@ def save(db, data):
                 'INSERT INTO attempts(card,day,correct,mistake,score_origin,own_attempt) VALUES(%s,%s,%s,%s,%s,%s)',
                 (ident,day,right,mistake,score_origin,own_attempt),
             )
-            if not right:
+            if not right and rules_engine.is_rule_enabled(db,'repeat_mistake'):
                 db.execute(
                     'UPDATE cards SET streak=%s,due=%s,miss_count=miss_count+1,last_misconception=%s WHERE id=%s',
                     (streak,due,mistake or card.get('last_misconception',''),ident),
@@ -406,16 +420,14 @@ def save(db, data):
             else:
                 ident = db.execute('INSERT INTO work(title,brief,stage,evidence,next_step,views,saves,post_id,updated,created,kind,source_job) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
                                    values+(day,action,source_job)).fetchone()['id']
-        # Schedule a 48-hour analytics reminder slot when a reel transitions to Published!
-        if has_os and action=='create' and data['stage']=='Published' and prev_stage!='Published' and due_48h:
-            existing_rem = db.execute("SELECT 1 FROM schedule_slots WHERE work_id=%s AND slot_kind='metrics_48h'",(ident,)).fetchone()
-            if not existing_rem:
-                db.execute(
-                    "INSERT INTO schedule_slots(work_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) "
-                    "VALUES(%s,'metrics_48h',%s,%s,15,'Planned','Collect 48-hour views, saves, shares & follows',%s)",
-                    (ident,f"48h reel analytics check · {data['title'][:60]}",due_48h,now_iso),
-                )
-                rules_engine.record_rule_outcome(db,'published_48h_metrics',f"Scheduled 48h metrics check for reel #{ident}")
+        # Schedule a 48-hour analytics reminder slot when a reel transitions to Published (only if published_48h_metrics rule is enabled)!
+        if action=='create' and due_48h and rules_engine.should_schedule_48h_metrics(db,ident,data['stage'],prev_stage):
+            db.execute(
+                "INSERT INTO schedule_slots(work_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) "
+                "VALUES(%s,'metrics_48h',%s,%s,15,'Planned','Collect 48-hour views, saves, shares & follows',%s)",
+                (ident,f"48h reel analytics check · {data['title'][:60]}",due_48h,now_iso),
+            )
+            rules_engine.record_rule_outcome(db,'published_48h_metrics',f"Scheduled 48h metrics check for reel #{ident}")
         return f'/{action}?id={ident}'
     if action == 'goal':
         title = required('title')
@@ -584,7 +596,8 @@ def save(db, data):
         meta_obj['last_diag_key'] = sig_key
         meta_obj['last_diag_job'] = jid
         db.execute('UPDATE work SET meta=%s WHERE id=%s',(Jsonb(meta_obj),ident))
-        rules_engine.record_rule_outcome(db,'feature_or_failure',f'Queued diagnostic draft #{jid} for feature #{ident}')
+        if rules_engine.is_rule_enabled(db,'feature_or_failure'):
+            rules_engine.record_rule_outcome(db,'feature_or_failure',f'Queued diagnostic draft #{jid} for feature #{ident}')
         return '/jobs'
     elif action == 'rerender_reel':
         if _in_cloud():
@@ -1012,7 +1025,7 @@ def study(db, ident, example, args=None, form_data=None):
             f'Auto MCQ {sb["mcq_correct"]}/{sb["mcq_attempts"]}){caution}</small>'
             f'{mistakes_txt}<br><small>Next exercise: {h(sb["next_exercise"][:110])}</small></article>'
         )
-    if reel_idea and has_os:
+    if reel_idea and has_os and rules_engine.is_rule_enabled(db,'concept_to_reel'):
         right += (
             f'<div class="notice"><b>1 teachable reel idea from your study log</b>'
             f'<p><small>{h(reel_idea["subject"])}: {h(reel_idea["focus"])}</small></p>'
@@ -1507,7 +1520,7 @@ def review(db,ident,args=None):
     return grid(left,right+'</section>')
 
 def page_for_action(action):
-    if action in {'omnibox','command_supply_notes','command_accept_alt','slot_status'}:
+    if action in {'omnibox','omnibox_confirm','command_supply_notes','command_accept_alt','command_budget_choice','slot_status'}:
         return 'today'
     if action in {'toggle_rule','save_mode_controls'}:
         return 'rules'

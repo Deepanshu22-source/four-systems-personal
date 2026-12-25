@@ -35,14 +35,15 @@ def migrate(admin):
     }
     applied=[]
     with psycopg.connect(**admin) as db:
-        if not db.execute("SELECT 1 FROM pg_namespace WHERE nspname='four_systems'").fetchone():
-            raise ValueError('Project is not initialised yet. Run python3 setup_db.py without --migrate.')
-        for path in migration_files():
-            marker=checks.get(path.name)
-            if marker and db.execute('SELECT to_regclass(%s) AS reg',(marker,)).fetchone()['reg']:
-                continue
-            db.execute(path.read_text(),prepare=False)
-            applied.append(path.name)
+        with db.transaction():
+            if not db.execute("SELECT 1 FROM pg_namespace WHERE nspname='four_systems'").fetchone():
+                raise ValueError('Project is not initialised yet. Run python3 setup_db.py without --migrate.')
+            for path in migration_files():
+                marker=checks.get(path.name)
+                if marker and db.execute('SELECT to_regclass(%s)',(marker,)).fetchone()[0]:
+                    continue
+                db.execute(path.read_text(),prepare=False)
+                applied.append(path.name)
     return applied
 
 def main():

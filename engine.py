@@ -1,5 +1,5 @@
 """A single local worker with renewable leases, 3 provider modes, and 0-cost local fallbacks."""
-import datetime as dt, json, re, hashlib, fcntl, os, shutil, socket, subprocess
+import datetime as dt, json, re, hashlib, fcntl, os, shutil, socket, subprocess, uuid
 from pathlib import Path
 from psycopg.types.json import Jsonb
 from contracts import rules,validate,display,instruction,example,format_pdf_pages
@@ -10,7 +10,8 @@ PROMPT_VERSION='v2'
 DEFAULT_POLL_SECONDS=900
 LEASE_SECONDS=300
 SECRET_RE=re.compile(r'(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|sk-[a-z0-9_-]{22,}|(?:password|api_key|secret_access_key)\s*[:=]\s*\S+)')
-BASE=Path(__file__).resolve().parent
+CODE_ROOT=Path(__file__).resolve().parent
+BASE=CODE_ROOT
 ROUTE=dict(study='agy',build='codex',create='agy',review='codex')
 DEFAULT=dict(
     mode='local_only',
@@ -77,21 +78,157 @@ def save_settings(cfg):
     temp.replace(BASE/'settings.json')
     return merged
 
-def record_worker_heartbeat(db,cfg=None,now=None,succeeded=False):
+OWNER_CONTROLS_KEY='owner_controls'
+WORKER_STATUS_KEY='worker_status'
+
+def _has_web_state(db):
+    if db is None:
+        return False
+    row=db.execute("SELECT to_regclass('four_systems.web_state') AS r").fetchone()
+    return bool(row and row['r'])
+
+def save_owner_controls(db,cfg,source='web',now=None):
+    """Persist owner-requested settings in web_state['owner_controls'] without touching worker_status/last_seen_at."""
+    if not _has_web_state(db):
+        raise RuntimeError('Missing required four_systems.web_state table.')
+    ts=study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    iso=ts.isoformat(timespec='seconds')
+    prev_row=db.execute("SELECT payload FROM web_state WHERE key=%s",(OWNER_CONTROLS_KEY,)).fetchone()
+    prev=prev_row['payload'] if prev_row and isinstance(prev_row['payload'],dict) else {}
+    prev_rev=prev['revision'] if type(prev.get('revision')) is int and prev['revision']>=0 else 0
+    rev=prev_rev+1
+    mode=cfg['mode']
+    enable=[] if mode=='local_only' else [k for k in cfg.get('enable',[]) if k in rules]
+    route={k:'agy' for k in rules} if mode=='antigravity_only' else {**ROUTE,**(cfg.get('route') or {})}
+    payload=dict(
+        revision=rev,
+        updated_at=iso,
+        source=source,
+        mode=mode,
+        paused=bool(cfg.get('paused')),
+        enable=enable,
+        daily_limit=int(cfg['daily_limit']),
+        route=route,
+        quiet_hours=str(cfg.get('quiet_hours','23:00-06:30')),
+        daily_budget_minutes=int(cfg.get('daily_budget_minutes',90)),
+    )
+    db.execute(
+        "INSERT INTO web_state(key,payload,updated_at) VALUES(%s,%s,%s) "
+        "ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload,updated_at=EXCLUDED.updated_at",
+        (OWNER_CONTROLS_KEY,Jsonb(payload),iso),
+    )
+    return payload
+
+def read_owner_controls(db):
+    """Read and validate owner_controls from web_state. Returns ok=False if required controls cannot be read."""
+    if db is None:
+        return dict(present=False,ok=True,error='',revision=0,updated_at='',payload={})
+    try:
+        if not _has_web_state(db):
+            return dict(present=False,ok=False,error='Required web_state controls table is missing; holding dispatch.',revision=0,updated_at='',payload={})
+        row=db.execute("SELECT payload,updated_at FROM web_state WHERE key=%s",(OWNER_CONTROLS_KEY,)).fetchone()
+    except Exception:
+        return dict(present=False,ok=False,error='Unable to read owner_controls from database; holding dispatch.',revision=0,updated_at='',payload={})
+    if not row:
+        return dict(present=False,ok=True,error='',revision=0,updated_at='',payload={})
+    p=row.get('payload')
+    if not isinstance(p,dict):
+        return dict(present=True,ok=False,error='Corrupt owner_controls payload; holding dispatch.',revision=0,updated_at='',payload={})
+    rev=p.get('revision',1)
+    valid=(
+        type(rev) is int and rev>=1
+        and p.get('mode') in rules_engine.PROVIDER_MODES
+        and type(p.get('paused')) is bool
+        and type(p.get('daily_limit')) is int and 0<=p['daily_limit']<=20
+        and isinstance(p.get('enable'),list) and all(x in rules for x in p['enable'])
+        and isinstance(p.get('route'),dict) and all(p['route'].get(k) in ('codex','agy') for k in rules)
+    )
+    if not valid:
+        return dict(present=True,ok=False,error='Invalid owner_controls values in web_state; holding dispatch.',revision=0,updated_at='',payload={})
+    return dict(present=True,ok=True,error='',revision=rev,updated_at=str(p.get('updated_at') or ''),payload=p)
+
+def _locally_allowed_providers(local_cfg):
+    if local_cfg.get('mode')=='local_only' or not local_cfg.get('enable'):
+        return set()
+    if local_cfg.get('mode')=='antigravity_only':
+        return {'agy'}
+    allowed=set()
+    for m in local_cfg.get('enable',()):
+        prov=local_cfg['route'].get(m)
+        if prov=='agy':
+            allowed.add('agy')
+        elif prov=='codex':
+            allowed.add('codex')
+    if 'agy' in local_cfg.get('route',{}).values():
+        allowed.add('agy')
+    if local_cfg.get('codex_confirmed'):
+        allowed.add('codex')
+    return allowed
+
+def resolve_dispatch_controls(db,local_cfg=None):
+    """Merge local settings.json with web owner_controls: pause if either paused, lower cap wins, never escalate local permissions, fail closed on read error."""
+    if local_cfg is None:
+        try:
+            local=settings()
+        except Exception:
+            held={**DEFAULT,'mode':'local_only','paused':True,'daily_limit':0,'enable':[]}
+            return held,dict(ok=False,hold_reason='Unreadable local settings.json; holding dispatch.',ack_revision=0,remote_present=False)
+    else:
+        local=dict(local_cfg)
+    ctrl=read_owner_controls(db)
+    if not ctrl['ok']:
+        held={**local,'paused':True,'daily_limit':0,'enable':[]}
+        return held,dict(ok=False,hold_reason=ctrl['error'],ack_revision=0,remote_present=ctrl['present'])
+    if not ctrl['present']:
+        return local,dict(ok=True,hold_reason='',ack_revision=0,remote_present=False)
+    rem=ctrl['payload']
+    eff={**local}
+    eff['paused']=bool(local.get('paused')) or bool(rem.get('paused'))
+    eff['daily_limit']=min(int(local['daily_limit']),int(rem['daily_limit']))
+    rem_enable=[] if rem.get('mode')=='local_only' else list(rem.get('enable',[]))
+    eff['enable']=[k for k in local['enable'] if k in rem_enable]
+    if local.get('mode')=='local_only' or rem.get('mode')=='local_only':
+        eff['mode']='local_only'
+        eff['enable']=[]
+    elif local.get('mode')=='antigravity_only' or rem.get('mode')=='antigravity_only':
+        eff['mode']='antigravity_only'
+        eff['route']={k:'agy' for k in rules}
+    else:
+        eff['mode']='custom'
+        allowed_provs=_locally_allowed_providers(local)
+        merged_route=dict(local['route'])
+        for k in rules:
+            want_p=rem['route'].get(k)
+            if want_p in allowed_provs:
+                merged_route[k]=want_p
+        eff['route']=merged_route
+    if isinstance(rem.get('quiet_hours'),str) and rem['quiet_hours'].strip():
+        eff['quiet_hours']=rem['quiet_hours'].strip()
+    if type(rem.get('daily_budget_minutes')) is int and 10<=rem['daily_budget_minutes']<=720:
+        eff['daily_budget_minutes']=rem['daily_budget_minutes']
+    return eff,dict(ok=True,hold_reason='',ack_revision=ctrl['revision'],remote_present=True)
+
+def record_worker_heartbeat(db,cfg=None,now=None,succeeded=False,ack_revision=None,hold_reason='',local_cfg=None):
     cfg=cfg or settings()
     ts=study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
-    if not db.execute("SELECT to_regclass('four_systems.web_state') AS r").fetchone()['r']:
+    if not _has_web_state(db):
         return
-    prev_row=db.execute("SELECT payload FROM web_state WHERE key='worker_status'").fetchone()
+    if ack_revision is None:
+        ctrl=read_owner_controls(db)
+        ack_revision=ctrl['revision'] if ctrl['ok'] else 0
+    prev_row=db.execute("SELECT payload FROM web_state WHERE key=%s",(WORKER_STATUS_KEY,)).fetchone()
     prev=prev_row['payload'] if prev_row and isinstance(prev_row['payload'],dict) else {}
     iso=ts.isoformat(timespec='seconds')
     last_success=iso if succeeded else str(prev.get('last_success_at') or '')
     pending=db.execute("SELECT count(*) AS n FROM jobs WHERE state='Queued' AND demo=0").fetchone()['n']
+    loc=local_cfg or cfg
     payload=dict(
         version=VERSION,
         config_version=config_fingerprint(cfg),
         last_seen_at=iso,
         last_success_at=last_success,
+        ack_control_revision=int(ack_revision),
+        hold_reason=str(hold_reason or ''),
         mode=cfg['mode'],
         paused=bool(cfg['paused']),
         poll_interval=int(cfg.get('poll_interval',DEFAULT_POLL_SECONDS)),
@@ -102,12 +239,15 @@ def record_worker_heartbeat(db,cfg=None,now=None,succeeded=False):
         weekly=bool(cfg['weekly']),
         render=bool(cfg['render']),
         route=dict(cfg['route']),
+        local_paused=bool(loc.get('paused')),
+        local_daily_limit=int(loc.get('daily_limit',cfg['daily_limit'])),
+        local_enable=list(loc.get('enable',cfg['enable'])),
         pending_count=int(pending),
     )
     db.execute(
-        "INSERT INTO web_state(key,payload,updated_at) VALUES('worker_status',%s,%s) "
+        "INSERT INTO web_state(key,payload,updated_at) VALUES(%s,%s,%s) "
         "ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload,updated_at=EXCLUDED.updated_at",
-        (Jsonb(payload),iso),
+        (WORKER_STATUS_KEY,Jsonb(payload),iso),
     )
 
 def worker_status(db,now=None):
@@ -154,30 +294,95 @@ def worker_status(db,now=None):
         payload=payload,
     )
 
+def requested_settings(db=None):
+    """Return the owner's desired settings (from web_state['owner_controls'] when present, else effective/local defaults)."""
+    ctrl=read_owner_controls(db)
+    if ctrl['present'] and ctrl['ok']:
+        p=ctrl['payload']
+        return {
+            **DEFAULT,
+            'mode':p['mode'],
+            'paused':bool(p['paused']),
+            'enable':list(p['enable']),
+            'daily_limit':int(p['daily_limit']),
+            'route':dict(p['route']),
+            'quiet_hours':str(p.get('quiet_hours','23:00-06:30')),
+            'daily_budget_minutes':int(p.get('daily_budget_minutes',90)),
+        }
+    return effective_settings(db)
+
+def control_sync_status(db,now=None):
+    """Compare requested owner_controls against worker_status without faking heartbeats."""
+    wstat=worker_status(db,now=now)
+    ctrl=read_owner_controls(db)
+    applied=wstat.get('payload') or {}
+    has_worker=bool(wstat.get('last_seen_at'))
+    ack_rev=int(applied.get('ack_control_revision') or 0) if has_worker else 0
+    req_rev=ctrl['revision'] if (ctrl['present'] and ctrl['ok']) else 0
+    pending_ack=bool(ctrl['present'] and (not ctrl['ok'] or not has_worker or ack_rev<req_rev))
+    return dict(
+        requested_present=ctrl['present'],
+        requested_ok=ctrl['ok'],
+        requested_error=ctrl['error'],
+        requested_revision=req_rev,
+        requested_updated_ist=study_timer.format_ist(ctrl['updated_at']) if ctrl.get('updated_at') else '',
+        requested=ctrl['payload'] if (ctrl['present'] and ctrl['ok']) else {},
+        worker_connected=has_worker,
+        worker_health=wstat.get('health','never_connected'),
+        worker_last_seen_ist=wstat.get('last_seen_ist',''),
+        ack_revision=ack_rev,
+        applied=applied if has_worker else {},
+        pending_ack=pending_ack,
+    )
+
 def effective_settings(db=None):
     if not database.is_cloud():
-        return settings()
+        eff,_=resolve_dispatch_controls(db)
+        return eff
     ws=worker_status(db).get('payload') or {}
-    merged={**DEFAULT}
+    base={**DEFAULT}
     if ws.get('mode') in rules_engine.PROVIDER_MODES:
-        merged['mode']=ws['mode']
+        base['mode']=ws['mode']
     if isinstance(ws.get('paused'),bool):
-        merged['paused']=ws['paused']
+        base['paused']=ws['paused']
     if isinstance(ws.get('enable'),list) and all(x in rules for x in ws['enable']):
-        merged['enable']=list(ws['enable'])
+        base['enable']=list(ws['enable'])
     if isinstance(ws.get('daily_limit'),int) and 0<=ws['daily_limit']<=20:
-        merged['daily_limit']=ws['daily_limit']
+        base['daily_limit']=ws['daily_limit']
     if isinstance(ws.get('route'),dict) and all(ws['route'].get(k) in ('codex','agy') for k in rules):
-        merged['route']=dict(ws['route'])
+        base['route']=dict(ws['route'])
     if isinstance(ws.get('poll_interval'),int) and 60<=ws['poll_interval']<=86400:
-        merged['poll_interval']=ws['poll_interval']
+        base['poll_interval']=ws['poll_interval']
     if isinstance(ws.get('quiet_hours'),str):
-        merged['quiet_hours']=ws['quiet_hours']
+        base['quiet_hours']=ws['quiet_hours']
     if isinstance(ws.get('daily_budget_minutes'),int):
-        merged['daily_budget_minutes']=ws['daily_budget_minutes']
+        base['daily_budget_minutes']=ws['daily_budget_minutes']
     for k in ('weekly','render'):
         if isinstance(ws.get(k),bool):
-            merged[k]=ws[k]
+            base[k]=ws[k]
+    ctrl=read_owner_controls(db)
+    if not ctrl['present']:
+        return base
+    if not ctrl['ok']:
+        return {**base,'paused':True,'daily_limit':0,'enable':[]}
+    rem=ctrl['payload']
+    has_worker=bool(ws.get('last_seen_at'))
+    loc_paused=bool(ws.get('local_paused')) if has_worker else False
+    loc_limit=int(ws['local_daily_limit']) if (has_worker and type(ws.get('local_daily_limit')) is int) else 20
+    merged={
+        **base,
+        'mode':rem['mode'],
+        'paused':bool(rem['paused']) or loc_paused,
+        'daily_limit':min(int(rem['daily_limit']),loc_limit) if has_worker else int(rem['daily_limit']),
+        'enable':([k for k in ws.get('local_enable',rem['enable']) if k in rem['enable']] if (has_worker and isinstance(ws.get('local_enable'),list)) else list(rem['enable'])),
+        'route':dict(rem['route']),
+        'quiet_hours':str(rem.get('quiet_hours',base['quiet_hours'])),
+        'daily_budget_minutes':int(rem.get('daily_budget_minutes',base['daily_budget_minutes'])),
+    }
+    if merged['mode']=='local_only':
+        merged['enable']=[]
+    elif merged['mode']=='antigravity_only':
+        merged['route']={k:'agy' for k in rules}
     return merged
 
 def init(db):
@@ -317,31 +522,45 @@ def read_source(f):
         return format_pdf_pages(r.stdout)
     return f.read_text(encoding='utf-8')
 
-def scan(db):
+def eligible_inbox_items(db):
+    """Inspect inbox folders for files whose automation rule is enabled without modifying state."""
     import time
+    items=[]
     problems=[]
-    has_os=database.has_os_schema(db)
     for k in rules:
-        for f in sorted((BASE/'inbox'/k).iterdir()):
+        if not rules_engine.inbox_kind_eligible(db,k):
+            continue
+        inbox_dir=BASE/'inbox'/k
+        if not inbox_dir.exists():
+            continue
+        for f in sorted(inbox_dir.iterdir()):
             if f.name.startswith('.') or f.suffix.lower() not in {'.txt','.md','.pdf','.diff','.patch'}: continue
             try:
                 if time.time()-f.stat().st_mtime<3: continue
                 text=read_source(f)
                 sig=hashlib.sha256(text.strip().encode()).hexdigest()
                 if not db.execute('SELECT 1 FROM jobs WHERE kind=%s AND label=%s AND demo=0',(k,'Inbox '+sig)).fetchone():
-                    sid=store_source(db,text[:24000],lecture_title=f.stem,source_kind='pdf' if f.suffix.lower()=='.pdf' else 'notes',origin_label='Inbox '+f.name) if has_os else None
-                    # Split oversized inbox lectures cleanly instead of dropping sections
-                    if len(text)>24000 and k=='study':
-                        chunks=_split_into_bounded_chunks(text,22000)
-                        for idx,ch in enumerate(chunks,1):
-                            part_sig=hashlib.sha256((sig+f':part{idx}').encode()).hexdigest()
-                            queue(db,k,ch,f'Inbox {sig}' if idx==1 else f'Inbox {part_sig}',source_id=sid)
-                    else:
-                        queue(db,k,text,'Inbox '+sig,source_id=sid)
-                    if has_os and k=='study':
-                        rules_engine.record_rule_outcome(db,'inbox_lecture',f'Queued {f.name}')
+                    items.append((k,rules_engine.INBOX_RULE_MAP.get(k,''),f,text,sig))
             except (ValueError,OSError,subprocess.TimeoutExpired) as e:
                 problems.append(f'{f.name} — {e}')
+    return items,problems
+
+def scan(db):
+    has_os=database.has_os_schema(db)
+    items,problems=eligible_inbox_items(db)
+    for k,rkey,f,text,sig in items:
+        sid=store_source(db,text[:24000],lecture_title=f.stem,source_kind='pdf' if f.suffix.lower()=='.pdf' else 'notes',origin_label='Inbox '+f.name) if has_os else None
+        # Split oversized inbox lectures cleanly instead of dropping sections
+        if len(text)>24000 and k=='study':
+            chunks=_split_into_bounded_chunks(text,22000)
+            for idx,ch in enumerate(chunks,1):
+                part_sig=hashlib.sha256((sig+f':part{idx}').encode()).hexdigest()
+                queue(db,k,ch,f'Inbox {sig}' if idx==1 else f'Inbox {part_sig}',source_id=sid)
+        else:
+            queue(db,k,text,'Inbox '+sig,source_id=sid)
+        if has_os and rkey:
+            rules_engine.record_rule_outcome(db,rkey,f'Queued {f.name}')
+    (BASE/'outbox').mkdir(exist_ok=True)
     (BASE/'outbox'/'inbox-errors.txt').write_text('\n'.join(problems))
 
 def _split_into_bounded_chunks(text, limit=22000):
@@ -562,14 +781,13 @@ def routine(db,now,cfg):
             for field,title in (('question','questions'),('answer','answers')):
                 content=[f"{i}. {r['topic']} — {r[field]}" for i,r in enumerate(cards,1)]
                 (paper/(title+'.txt')).write_text('\n\n'.join(content))
-    if cfg['weekly'] and not cfg.get('paused') and cfg.get('mode')!='local_only' and 'review' in cfg['enable']:
-        if (now.weekday()==6 and now.hour>=18) or now.weekday()==0:
-            sunday=now.date()-dt.timedelta(days=1 if now.weekday()==0 else 0)
-            stamp=sunday.isoformat()
-            if db.execute('INSERT INTO ticks(day) VALUES(%s) ON CONFLICT (day) DO NOTHING',(stamp,)).rowcount:
-                put(db,'review','Weekly '+stamp,summary(db)[:23000]+'\nUse recorded evidence only. Ask for missing time budget.',key='weekly-'+stamp)
-                if database.has_os_schema(db):
-                    rules_engine.record_rule_outcome(db,'sunday_6pm_review',f'Queued weekly review {stamp}',now=now)
+    sun_elig=rules_engine.sunday_review_eligibility(db,cfg,now)
+    if sun_elig['eligible']:
+        stamp=sun_elig['sunday']
+        if db.execute('INSERT INTO ticks(day) VALUES(%s) ON CONFLICT (day) DO NOTHING',(stamp,)).rowcount:
+            put(db,'review','Weekly '+stamp,summary(db)[:23000]+'\nUse recorded evidence only. Ask for missing time budget.',key='weekly-'+stamp)
+            if database.has_os_schema(db):
+                rules_engine.record_rule_outcome(db,'sunday_6pm_review',f'Queued weekly review {stamp}',now=now)
 
 def recover_expired_leases(db, now):
     """Recover only crashed/expired Running claims; flag post-dispatch crashes as UnknownOutcome."""
@@ -609,7 +827,11 @@ def renew_lease(db, job_id, worker_id, now=None):
 
 def step(db,gen=None,worker_id=None,now=None):
     gen=gen or providers.generate
-    cfg=settings()
+    try:
+        local_cfg=settings()
+    except Exception:
+        local_cfg=None
+    cfg,ctrl_meta=resolve_dispatch_controls(db,local_cfg)
     ts=study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
     day=ts.date().isoformat()
     wid=worker_id or f"{socket.gethostname()}:{os.getpid()}"
@@ -619,10 +841,15 @@ def step(db,gen=None,worker_id=None,now=None):
         recover_expired_leases(db,ts)
         scan(db)
         routine(db,ts,cfg)
-        record_worker_heartbeat(db,cfg,ts)
+        record_worker_heartbeat(
+            db,cfg,ts,
+            ack_revision=ctrl_meta['ack_revision'],
+            hold_reason=ctrl_meta['hold_reason'],
+            local_cfg=local_cfg,
+        )
 
     count=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
-    if cfg.get('paused') or cfg.get('mode')=='local_only':
+    if not ctrl_meta['ok'] or cfg.get('paused') or cfg.get('mode')=='local_only' or cfg['daily_limit']<=0:
         return count
 
     paused={
@@ -634,85 +861,108 @@ def step(db,gen=None,worker_id=None,now=None):
     queued_ids=[r['id'] for r in db.execute("SELECT id FROM jobs WHERE state='Queued' ORDER BY id").fetchall()]
     any_succeeded=False
     for i in queued_ids:
-        cfg=settings()
-        if cfg.get('paused') or cfg.get('mode')=='local_only':
-            break
-        # Claim atomically under transaction lock so two concurrent workers never double-launch a job or exceed daily_limit.
+        try:
+            local_cfg=settings()
+        except Exception:
+            local_cfg=None
+        # Claim atomically under transaction lock and re-read cloud pause/cap before EVERY job claim (including subsequent jobs in one poll).
         call_id=None
         cached_raw=None
+        stop_dispatch=False
+        skip_job=False
         with db.transaction():
             db.execute("SELECT pg_advisory_xact_lock(471933206)")
-            count=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
-            if count>=cfg['daily_limit']:
-                break
-            row=db.execute("SELECT * FROM jobs WHERE id=%s AND state='Queued' FOR UPDATE SKIP LOCKED",(i,)).fetchone()
-            if not row:
-                continue
-            k=row['kind']
-            name=cfg['route'][k]
-            if k not in cfg['enable'] or name in paused:
-                continue
-            if name=='codex' and cfg.get('mode')=='custom' and not cfg.get('codex_confirmed') and gen is providers.generate:
-                db.execute(
-                    "UPDATE jobs SET state='Paused',detail='Codex requires explicit --confirm-codex opt-in to protect ChatGPT balances.' WHERE id=%s",
-                    (i,),
-                )
-                continue
-            req_prov=row.get('requested_provider') or row['provider']
-            if req_prov!=name and not row.get('route_approved'):
-                conflict_msg=(
-                    f'Route conflict: queued for {req_prov}, but Mac worker is configured for {name}. '
-                    f'Approve provider switch or change worker route.'
-                )
-                db.execute("UPDATE jobs SET state='Paused',detail=%s WHERE id=%s AND state='Queued'",(conflict_msg,i))
-                _sync_command_state(db,row.get('command_id'))
-                continue
-            if SECRET_RE.search(row['source']):
-                hold_msg='Possible secret. Dismiss and submit a sanitised copy.'
-                if db.execute("UPDATE jobs SET state='Paused',detail=%s WHERE id=%s AND state='Queued'",(hold_msg,i)).rowcount:
-                    db.execute('INSERT INTO validation_holds(job,day,reason) VALUES(%s,%s,%s)',(i,day,hold_msg))
-                _sync_command_state(db,row.get('command_id'))
-                continue
-
-            # Check verified local prompt/source-version cache before reserving a model launch!
-            cache_key=compute_prompt_cache_key(k,name,row['source'])
-            if has_os and cache_key:
-                hit=db.execute(
-                    "SELECT result FROM jobs WHERE prompt_cache_key=%s AND state IN ('Draft','Accepted') AND result<>'' AND id<>%s ORDER BY id DESC LIMIT 1",
-                    (cache_key,i),
-                ).fetchone()
-                if hit:
-                    try:
-                        validate(k,json.loads(hit['result']),row['source'])
-                        cached_raw=hit['result']
-                        db.execute(
-                            "UPDATE jobs SET result=%s,state='Draft',provider=%s,executed_provider=%s,prompt_cache_key=%s,"
-                            "detail='Reused verified cache for identical source & route (0 launches spent).' WHERE id=%s",
-                            (cached_raw,name,name,cache_key,i),
-                        )
-                    except Exception:
-                        cached_raw=None
-            if cached_raw is not None:
-                _sync_command_state(db,row.get('command_id'))
+            cfg,ctrl_meta=resolve_dispatch_controls(db,local_cfg)
+            if not ctrl_meta['ok'] or cfg.get('paused') or cfg.get('mode')=='local_only':
+                stop_dispatch=True
             else:
-                lease_exp=(ts+dt.timedelta(seconds=LEASE_SECONDS)).isoformat(timespec='seconds')
-                if has_os:
-                    db.execute(
-                        "UPDATE jobs SET state='Running',provider=%s,executed_provider=%s,lease_owner=%s,lease_expires_at=%s,"
-                        "dispatch_uncertain=1,prompt_cache_key=%s,config_version=%s WHERE id=%s AND state='Queued'",
-                        (name,name,wid,lease_exp,cache_key,config_fingerprint(cfg),i),
-                    )
-                    call_id=db.execute(
-                        "INSERT INTO calls(job,day,provider,outcome) VALUES(%s,%s,%s,'launched') RETURNING id",
-                        (i,day,name),
-                    ).fetchone()['id']
+                count=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
+                if count>=cfg['daily_limit']:
+                    stop_dispatch=True
+            if stop_dispatch:
+                record_worker_heartbeat(
+                    db,cfg,ts,
+                    succeeded=any_succeeded,
+                    ack_revision=ctrl_meta['ack_revision'],
+                    hold_reason=ctrl_meta['hold_reason'],
+                    local_cfg=local_cfg,
+                )
+            else:
+                row=db.execute("SELECT * FROM jobs WHERE id=%s AND state='Queued' FOR UPDATE SKIP LOCKED",(i,)).fetchone()
+                if not row:
+                    skip_job=True
                 else:
-                    db.execute(
-                        "UPDATE jobs SET state='Running',provider=%s,executed_provider=%s WHERE id=%s AND state='Queued'",
-                        (name,name,i),
-                    )
-                    db.execute('INSERT INTO calls(job,day,provider) VALUES(%s,%s,%s)',(i,day,name))
-                count+=1
+                    k=row['kind']
+                    name=cfg['route'][k]
+                    if k not in cfg['enable'] or name in paused:
+                        skip_job=True
+                    elif name=='codex' and cfg.get('mode')=='custom' and not cfg.get('codex_confirmed') and gen is providers.generate:
+                        db.execute(
+                            "UPDATE jobs SET state='Paused',detail='Codex requires explicit --confirm-codex opt-in to protect ChatGPT balances.' WHERE id=%s",
+                            (i,),
+                        )
+                        skip_job=True
+                    else:
+                        req_prov=row.get('requested_provider') or row['provider']
+                        if req_prov!=name and not row.get('route_approved'):
+                            conflict_msg=(
+                                f'Route conflict: queued for {req_prov}, but Mac worker is configured for {name}. '
+                                f'Approve provider switch or change worker route.'
+                            )
+                            db.execute("UPDATE jobs SET state='Paused',detail=%s WHERE id=%s AND state='Queued'",(conflict_msg,i))
+                            _sync_command_state(db,row.get('command_id'))
+                            skip_job=True
+                        elif SECRET_RE.search(row['source']):
+                            hold_msg='Possible secret. Dismiss and submit a sanitised copy.'
+                            if db.execute("UPDATE jobs SET state='Paused',detail=%s WHERE id=%s AND state='Queued'",(hold_msg,i)).rowcount:
+                                db.execute('INSERT INTO validation_holds(job,day,reason) VALUES(%s,%s,%s)',(i,day,hold_msg))
+                            _sync_command_state(db,row.get('command_id'))
+                            skip_job=True
+                        else:
+                            # Check verified local prompt/source-version cache before reserving a model launch!
+                            cache_key=compute_prompt_cache_key(k,name,row['source'])
+                            if has_os and cache_key:
+                                hit=db.execute(
+                                    "SELECT result FROM jobs WHERE prompt_cache_key=%s AND state IN ('Draft','Accepted') AND result<>'' AND id<>%s ORDER BY id DESC LIMIT 1",
+                                    (cache_key,i),
+                                ).fetchone()
+                                if hit:
+                                    try:
+                                        validate(k,json.loads(hit['result']),row['source'])
+                                        cached_raw=hit['result']
+                                        db.execute(
+                                            "UPDATE jobs SET result=%s,state='Draft',provider=%s,executed_provider=%s,prompt_cache_key=%s,"
+                                            "detail='Reused verified cache for identical source & route (0 launches spent).' WHERE id=%s",
+                                            (cached_raw,name,name,cache_key,i),
+                                        )
+                                    except Exception:
+                                        cached_raw=None
+                            if cached_raw is not None:
+                                _sync_command_state(db,row.get('command_id'))
+                            else:
+                                lease_exp=(ts+dt.timedelta(seconds=LEASE_SECONDS)).isoformat(timespec='seconds')
+                                if has_os:
+                                    db.execute(
+                                        "UPDATE jobs SET state='Running',provider=%s,executed_provider=%s,lease_owner=%s,lease_expires_at=%s,"
+                                        "dispatch_uncertain=1,prompt_cache_key=%s,config_version=%s WHERE id=%s AND state='Queued'",
+                                        (name,name,wid,lease_exp,cache_key,config_fingerprint(cfg),i),
+                                    )
+                                    call_id=db.execute(
+                                        "INSERT INTO calls(job,day,provider,outcome) VALUES(%s,%s,%s,'launched') RETURNING id",
+                                        (i,day,name),
+                                    ).fetchone()['id']
+                                else:
+                                    db.execute(
+                                        "UPDATE jobs SET state='Running',provider=%s,executed_provider=%s WHERE id=%s AND state='Queued'",
+                                        (name,name,i),
+                                    )
+                                    db.execute('INSERT INTO calls(job,day,provider) VALUES(%s,%s,%s)',(i,day,name))
+                                count+=1
+
+        if stop_dispatch:
+            break
+        if skip_job:
+            continue
 
         if cached_raw is not None:
             try: export(dict(row,result=cached_raw),cfg['render'])
@@ -755,9 +1005,208 @@ def step(db,gen=None,worker_id=None,now=None):
         except Exception:
             with db.transaction(): db.execute("UPDATE jobs SET detail='Export or render failed. Draft saved. Run export again locally.' WHERE id=%s",(i,))
 
+    end_ts=study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    try:
+        local_end=settings()
+    except Exception:
+        local_end=None
+    end_cfg,end_meta=resolve_dispatch_controls(db,local_end)
     with db.transaction():
-        record_worker_heartbeat(db,settings(),study_timer.now_ist(),succeeded=any_succeeded)
+        record_worker_heartbeat(
+            db,end_cfg,end_ts,
+            succeeded=any_succeeded,
+            ack_revision=end_meta['ack_revision'],
+            hold_reason=end_meta['hold_reason'],
+            local_cfg=local_end,
+        )
     return db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
+
+def _smoke_hold_reason(eff,ctrl_meta,used_count,dest_prov,paused_provs,gen):
+    if not ctrl_meta['ok']:
+        return ctrl_meta['hold_reason']
+    if eff.get('paused'):
+        return 'Dispatch held: Global or local pause is active.'
+    if eff.get('mode')=='local_only':
+        return 'Dispatch held: Operating mode is local_only (0 live AI calls).'
+    if 'study' not in eff.get('enable',()):
+        return 'Dispatch held: Study module is disabled.'
+    if used_count>=eff['daily_limit']:
+        return f"Dispatch held: Daily launch cap reached ({used_count} / {eff['daily_limit']})."
+    if dest_prov in paused_provs:
+        return f'Dispatch held: Provider {dest_prov} has an unresolved Paused/UnknownOutcome job.'
+    if dest_prov=='codex' and eff.get('mode')=='custom' and not eff.get('codex_confirmed') and gen is providers.generate:
+        return 'Dispatch held: Codex requires explicit --confirm-codex opt-in.'
+    return ''
+
+def run_smoke_test(db,execute=False,confirmed=False,gen=None,now=None):
+    """Isolated single-job smoke test: side-effect-free dry run, dedicated job ID, 0 inbox/routine/unrelated job processing."""
+    gen=gen or providers.generate
+    sample_file=(BASE/'examples'/'study.txt') if (BASE/'examples'/'study.txt').exists() else (CODE_ROOT/'examples'/'study.txt')
+    sample=sample_file.read_text(encoding='utf-8').strip()
+    ts=study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    day=ts.date().isoformat()
+    has_os=database.has_os_schema(db)
+    try:
+        local_cfg=settings()
+    except Exception:
+        local_cfg=None
+    eff,ctrl_meta=resolve_dispatch_controls(db,local_cfg)
+    dest_prov=eff['route']['study']
+    used_before=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
+    paused_provs={
+        r['executed_provider'] for r in db.execute(
+            "SELECT executed_provider FROM jobs WHERE state IN ('Paused','UnknownOutcome') AND executed_provider IN ('agy','codex')"
+        )
+    }
+
+    if not execute:
+        reason=_smoke_hold_reason(eff,ctrl_meta,used_before,dest_prov,paused_provs,gen)
+        detail=('Dry-run check — '+reason) if reason else f'Dry-run ready: 1 isolated Study job would dispatch to {dest_prov} (0 jobs queued, 0 launches).'
+        return dict(
+            job_id=None,state='DryRun',cached=False,provider=dest_prov,mode=eff['mode'],
+            paused=bool(eff['paused']),daily_limit=eff['daily_limit'],payload_chars=len(sample),
+            day=day,daily_count_before=used_before,daily_count_after=used_before,launch_delta=0,detail=detail,
+        )
+
+    if not confirmed:
+        raise ValueError('Pass --execute --confirmed after checking agy usage and overage=Never.')
+
+    with open(BASE/'worker.lock','a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return dict(
+                job_id=None,state='BusyWorker',cached=False,provider=dest_prov,mode=eff['mode'],
+                paused=bool(eff['paused']),daily_limit=eff['daily_limit'],payload_chars=len(sample),
+                day=day,daily_count_before=used_before,daily_count_after=used_before,launch_delta=0,
+                detail='Another local worker holds worker.lock; smoke test skipped safely.',
+            )
+        if not database.exclusive(db):
+            return dict(
+                job_id=None,state='BusyWorker',cached=False,provider=dest_prov,mode=eff['mode'],
+                paused=bool(eff['paused']),daily_limit=eff['daily_limit'],payload_chars=len(sample),
+                day=day,daily_count_before=used_before,daily_count_after=used_before,launch_delta=0,
+                detail='Another worker holds the database advisory lock; smoke test skipped safely.',
+            )
+        try:
+            wid=f"{socket.gethostname()}:{os.getpid()}:smoke"
+            cached_raw=None
+            call_id=None
+            row=None
+            with db.transaction():
+                db.execute("SELECT pg_advisory_xact_lock(471933206)")
+                try:
+                    local_cfg=settings()
+                except Exception:
+                    local_cfg=None
+                eff,ctrl_meta=resolve_dispatch_controls(db,local_cfg)
+                dest_prov=eff['route']['study']
+                used_before=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
+                paused_provs={
+                    r['executed_provider'] for r in db.execute(
+                        "SELECT executed_provider FROM jobs WHERE state IN ('Paused','UnknownOutcome') AND executed_provider IN ('agy','codex')"
+                    )
+                }
+                reason=_smoke_hold_reason(eff,ctrl_meta,used_before,dest_prov,paused_provs,gen)
+                if reason:
+                    return dict(
+                        job_id=None,state='Held',cached=False,provider=dest_prov,mode=eff['mode'],
+                        paused=bool(eff['paused']),daily_limit=eff['daily_limit'],payload_chars=len(sample),
+                        day=day,daily_count_before=used_before,daily_count_after=used_before,launch_delta=0,detail=reason,
+                    )
+                smoke_key=f'owner-smoke-test:{uuid.uuid4().hex}'
+                jid=put(db,'study','Owner smoke-test',sample,key=smoke_key,requested_provider=dest_prov)
+                row=db.execute("SELECT * FROM jobs WHERE id=%s FOR UPDATE",(jid,)).fetchone()
+                cache_key=compute_prompt_cache_key('study',dest_prov,sample)
+                if has_os and cache_key:
+                    hit=db.execute(
+                        "SELECT result FROM jobs WHERE prompt_cache_key=%s AND state IN ('Draft','Accepted') AND result<>'' AND id<>%s ORDER BY id DESC LIMIT 1",
+                        (cache_key,jid),
+                    ).fetchone()
+                    if hit:
+                        try:
+                            validate('study',json.loads(hit['result']),sample)
+                            cached_raw=hit['result']
+                            db.execute(
+                                "UPDATE jobs SET result=%s,state='Draft',provider=%s,executed_provider=%s,prompt_cache_key=%s,"
+                                "detail='Reused verified cache for identical source & route (0 launches spent).' WHERE id=%s",
+                                (cached_raw,dest_prov,dest_prov,cache_key,jid),
+                            )
+                        except Exception:
+                            cached_raw=None
+                if cached_raw is None:
+                    lease_exp=(ts+dt.timedelta(seconds=LEASE_SECONDS)).isoformat(timespec='seconds')
+                    if has_os:
+                        db.execute(
+                            "UPDATE jobs SET state='Running',provider=%s,executed_provider=%s,lease_owner=%s,lease_expires_at=%s,"
+                            "dispatch_uncertain=1,prompt_cache_key=%s,config_version=%s WHERE id=%s",
+                            (dest_prov,dest_prov,wid,lease_exp,cache_key,config_fingerprint(eff),jid),
+                        )
+                        call_id=db.execute(
+                            "INSERT INTO calls(job,day,provider,outcome) VALUES(%s,%s,%s,'launched') RETURNING id",
+                            (jid,day,dest_prov),
+                        ).fetchone()['id']
+                    else:
+                        db.execute("UPDATE jobs SET state='Running',provider=%s,executed_provider=%s WHERE id=%s",(dest_prov,dest_prov,jid))
+                        db.execute('INSERT INTO calls(job,day,provider) VALUES(%s,%s,%s)',(jid,day,dest_prov))
+
+            if cached_raw is not None:
+                try: export(dict(row,result=cached_raw),eff['render'])
+                except Exception: pass
+                used_after=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
+                return dict(
+                    job_id=jid,state='Draft',cached=True,provider=dest_prov,mode=eff['mode'],
+                    paused=False,daily_limit=eff['daily_limit'],payload_chars=len(sample),
+                    day=day,daily_count_before=used_before,daily_count_after=used_after,launch_delta=0,
+                    detail=f'Smoke Job #{jid} reused verified cache (0 new launches).',
+                )
+
+            try:
+                obj=validate('study',gen(dest_prov,instruction('study',sample)),sample)
+                raw=json.dumps(obj,ensure_ascii=False)
+            except Exception as e:
+                msg=str(e)[:190] if type(e)==ValueError else 'Invalid result or CLI error. Check installation, login and limits.'
+                with db.transaction():
+                    if has_os:
+                        db.execute(
+                            "UPDATE jobs SET state='Paused',detail=%s,dispatch_uncertain=0,lease_owner='',lease_expires_at=NULL WHERE id=%s",
+                            (msg,jid),
+                        )
+                        if call_id:
+                            db.execute("UPDATE calls SET outcome='failed' WHERE id=%s",(call_id,))
+                    else:
+                        db.execute("UPDATE jobs SET state='Paused',detail=%s WHERE id=%s",(msg,jid))
+                used_after=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
+                return dict(
+                    job_id=jid,state='Paused',cached=False,provider=dest_prov,mode=eff['mode'],
+                    paused=False,daily_limit=eff['daily_limit'],payload_chars=len(sample),
+                    day=day,daily_count_before=used_before,daily_count_after=used_after,
+                    launch_delta=used_after-used_before,detail=msg,
+                )
+
+            with db.transaction():
+                if has_os:
+                    db.execute(
+                        "UPDATE jobs SET result=%s,state='Draft',dispatch_uncertain=0,lease_owner='',lease_expires_at=NULL WHERE id=%s",
+                        (raw,jid),
+                    )
+                    if call_id:
+                        db.execute("UPDATE calls SET outcome='succeeded' WHERE id=%s",(call_id,))
+                else:
+                    db.execute("UPDATE jobs SET result=%s,state='Draft' WHERE id=%s",(raw,jid))
+            try: export(dict(row,result=raw),eff['render'])
+            except Exception:
+                with db.transaction():
+                    db.execute("UPDATE jobs SET detail='Export or render failed. Draft saved. Run export again locally.' WHERE id=%s",(jid,))
+            used_after=db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
+            return dict(
+                job_id=jid,state='Draft',cached=False,provider=dest_prov,mode=eff['mode'],
+                paused=False,daily_limit=eff['daily_limit'],payload_chars=len(sample),
+                day=day,daily_count_before=used_before,daily_count_after=used_after,
+                launch_delta=used_after-used_before,detail=f'Smoke Job #{jid} completed as Draft (isolated single-job check).',
+            )
+        finally:
+            database.unlock(db)
 
 def tick(db):
     with open(BASE/'worker.lock','a') as lock:

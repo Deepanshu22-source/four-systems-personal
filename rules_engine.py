@@ -4,6 +4,12 @@ from psycopg.types.json import Jsonb
 import database, study_timer
 
 PROVIDER_MODES = ('local_only', 'antigravity_only', 'custom')
+INBOX_RULE_MAP = {
+    'study': 'inbox_lecture',
+    'build': 'feature_or_failure',
+    'create': 'concept_to_reel',
+    'review': 'sunday_6pm_review',
+}
 
 DEFAULT_RULES = (
     dict(
@@ -126,6 +132,55 @@ def ensure_rules(db):
     return [dict(row) for row in db.execute('SELECT * FROM automation_rules ORDER BY rule_key').fetchall()]
 
 
+def is_rule_enabled(db, rule_key):
+    if not database.has_os_schema(db):
+        return True
+    ensure_rules(db)
+    row = db.execute('SELECT enabled FROM automation_rules WHERE rule_key=%s', (rule_key,)).fetchone()
+    return bool(row and row['enabled'])
+
+
+def inbox_kind_eligible(db, kind):
+    rkey = INBOX_RULE_MAP.get(kind)
+    if not rkey or not database.has_os_schema(db):
+        return True
+    return is_rule_enabled(db, rkey)
+
+
+def sunday_review_eligibility(db, cfg, ts):
+    if isinstance(ts, str):
+        ts = study_timer.parse_ts(ts)
+    if database.has_os_schema(db) and not is_rule_enabled(db, 'sunday_6pm_review'):
+        return dict(eligible=False, sunday='', already_ran=False, reason='Rule sunday_6pm_review is paused.')
+    if not (cfg.get('weekly') and not cfg.get('paused') and cfg.get('mode') != 'local_only' and 'review' in cfg.get('enable', ())):
+        return dict(eligible=False, sunday='', already_ran=False, reason='Weekly review dispatch is disabled or paused.')
+    if not ((ts.weekday() == 6 and ts.hour >= 18) or ts.weekday() == 0):
+        return dict(eligible=False, sunday='', already_ran=False, reason='Outside Sunday >=18:00 IST / Monday catch-up window.')
+    sunday = (ts.date() - timedelta(days=1 if ts.weekday() == 0 else 0)).isoformat()
+    already = bool(db.execute('SELECT 1 FROM ticks WHERE day=%s', (sunday,)).fetchone())
+    if already:
+        return dict(eligible=False, sunday=sunday, already_ran=True, reason=f'Sunday review for {sunday} already ran (single-run guard active).')
+    return dict(eligible=True, sunday=sunday, already_ran=False, reason=f'Sunday 18:00 IST review eligible for week ending {sunday}.')
+
+
+def should_schedule_48h_metrics(db, work_id, new_stage, prev_stage):
+    if not database.has_os_schema(db) or new_stage != 'Published' or prev_stage == 'Published':
+        return False
+    if not is_rule_enabled(db, 'published_48h_metrics'):
+        return False
+    existing = db.execute("SELECT 1 FROM schedule_slots WHERE work_id=%s AND slot_kind='metrics_48h'", (work_id,)).fetchone()
+    return not bool(existing)
+
+
+def _periodic_checkin_eligible(rules_map, rule_key, min_hour, ts):
+    rule = rules_map.get(rule_key)
+    if not rule or not rule.get('enabled') or ts.hour < min_hour:
+        return False
+    today_str = ts.date().isoformat()
+    last_day = study_timer.parse_ts(rule['last_run_at']).date().isoformat() if rule.get('last_run_at') else ''
+    return last_day != today_str
+
+
 def set_rule_enabled(db, rule_key, enabled):
     if not database.has_os_schema(db):
         raise ValueError('Apply migration 008 to manage automation rules.')
@@ -169,40 +224,37 @@ def evaluate_periodic_rules(db, cfg, now=None, dry_run=False):
                 db.execute("UPDATE schedule_slots SET status='Overdue' WHERE id=%s", (s['id'],))
 
     # 2. Morning 07:00 IST catch-up (once per calendar day in IST)
-    m_rule = rules_map.get('morning_7am_plan')
-    if m_rule and m_rule['enabled'] and ts.hour >= 7:
-        last_day = study_timer.parse_ts(m_rule['last_run_at']).date().isoformat() if m_rule.get('last_run_at') else ''
-        if last_day != today_str:
-            due_cards = db.execute('SELECT count(*) AS n FROM cards WHERE due<=%s', (today_str,)).fetchone()['n']
-            msg = f'Morning catch-up ({today_str}): {due_cards} recall card(s) due, local agenda ready (0 AI calls).'
-            actions.append(msg)
-            if not dry_run:
-                record_rule_outcome(db, 'morning_7am_plan', msg, now=ts)
+    if _periodic_checkin_eligible(rules_map, 'morning_7am_plan', 7, ts):
+        due_cards = db.execute('SELECT count(*) AS n FROM cards WHERE due<=%s', (today_str,)).fetchone()['n']
+        msg = f'Morning catch-up ({today_str}): {due_cards} recall card(s) due, local agenda ready (0 AI calls).'
+        actions.append(msg)
+        if not dry_run:
+            record_rule_outcome(db, 'morning_7am_plan', msg, now=ts)
 
     # 3. Evening 21:00 IST short check-in (once per calendar day in IST)
-    e_rule = rules_map.get('evening_9pm_checkin')
-    if e_rule and e_rule['enabled'] and ts.hour >= 21:
-        last_day = study_timer.parse_ts(e_rule['last_run_at']).date().isoformat() if e_rule.get('last_run_at') else ''
-        if last_day != today_str:
-            open_slots = db.execute(
-                "SELECT count(*) AS n FROM schedule_slots WHERE status IN ('Planned','Overdue') AND starts_at::date=%s",
-                (today_str,),
-            ).fetchone()['n']
-            msg = f'Evening check-in ({today_str}): {open_slots} remaining/overdue slot(s) flagged on Today.'
-            actions.append(msg)
-            if not dry_run:
-                record_rule_outcome(db, 'evening_9pm_checkin', msg, now=ts)
+    if _periodic_checkin_eligible(rules_map, 'evening_9pm_checkin', 21, ts):
+        open_slots = db.execute(
+            "SELECT count(*) AS n FROM schedule_slots WHERE status IN ('Planned','Overdue') AND starts_at::date=%s",
+            (today_str,),
+        ).fetchone()['n']
+        msg = f'Evening check-in ({today_str}): {open_slots} remaining/overdue slot(s) flagged on Today.'
+        actions.append(msg)
+        if not dry_run:
+            record_rule_outcome(db, 'evening_9pm_checkin', msg, now=ts)
 
-    # 4. Dry-run preview for Sunday 6:00 PM IST review rule
-    s_rule = rules_map.get('sunday_6pm_review')
-    if s_rule and s_rule['enabled']:
-        if (ts.weekday() == 6 and ts.hour >= 18) or ts.weekday() == 0:
-            sunday = (ts.date() - timedelta(days=1 if ts.weekday() == 0 else 0)).isoformat()
-            already = db.execute('SELECT 1 FROM ticks WHERE day=%s', (sunday,)).fetchone()
-            if not already:
-                actions.append(f'Sunday 18:00 IST review eligible for week ending {sunday}.')
-            elif dry_run:
-                actions.append(f'Sunday review for {sunday} already ran (single-run guard active).')
+    # 4. Shared inbox eligibility preview (dry-run only; live execution runs via engine.scan using the exact same helper)
+    if dry_run and not database.is_cloud():
+        import engine
+        inbox_items, _ = engine.eligible_inbox_items(db)
+        for kind, rkey, fpath, _, _ in inbox_items:
+            actions.append(f'Inbox rule ({rkey}) eligible: {fpath.name} ready to queue {kind.title()} draft.')
+
+    # 5. Shared Sunday 6:00 PM IST / Monday catch-up review eligibility check
+    sun_check = sunday_review_eligibility(db, cfg, ts)
+    if sun_check['eligible']:
+        actions.append(sun_check['reason'])
+    elif dry_run and sun_check.get('already_ran'):
+        actions.append(sun_check['reason'])
 
     if quiet := in_quiet_hours(ts, cfg.get('quiet_hours', '23:00-06:30')):
         actions.append(f"Quiet hours active ({cfg.get('quiet_hours', '23:00-06:30')} IST): non-urgent notifications suppressed.")

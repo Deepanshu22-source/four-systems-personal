@@ -5,6 +5,8 @@ from psycopg.types.json import Jsonb
 import database, engine, rules_engine, study_timer
 
 KNOWN_COURSES = ('DBMS', 'PDSA', 'BDM', 'MAD', 'MLF', 'MLT', 'MLP', 'TDS', 'STATS', 'MATH', 'PYTHON', 'JAVA')
+PREVIEW_DRAFT_PREFIX = 'command_preview_draft:'
+PREVIEW_TTL_HOURS = 24
 WEEKDAYS = {
     'monday': 0, 'mon': 0, 'somwar': 0,
     'tuesday': 1, 'tue': 1, 'tues': 1, 'mangalwar': 1,
@@ -85,7 +87,7 @@ def _extract_budget_minutes(cmd):
     unit = m.group(2).lower()
     if unit.startswith('h'):
         val *= 60
-    return max(10, min(val, 480))
+    return max(5, min(val, 480))
 
 
 def _resolve_datetime_ist(cmd, ref_now):
@@ -250,31 +252,57 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
     scheduled_dt, time_was_defaulted = _resolve_datetime_ist(cmd_text, ref_now)
     budget_minutes = _extract_budget_minutes(cmd_text)
 
-    # Allocate time cleanly: e.g. 45 min with Study + Reel -> 30 min practice + 15 min reel review!
+    # Allocate time cleanly without ever silently overbooking:
+    # - >= 25 min combined budget fits both minimums (15m Study + 10m Reel; 45m keeps exact 30m + 15m split).
+    # - < 25 min combined budget books a single slot <= budget_minutes, visibly defers the other task, and offers a choice.
+    min_study_mins = 15
+    min_reel_mins = 10
+    min_combined_mins = min_study_mins + min_reel_mins
     planned_slots = []
+    deferred_tasks = []
+    budget_choice_available = False
     if scheduled_dt is not None:
         if wants_study and wants_create:
             total_b = budget_minutes or 45
-            study_mins = 30 if total_b == 45 else max(15, int(round((total_b * 2 / 3) / 5.0) * 5))
-            reel_mins = max(10, total_b - study_mins)
             label_prefix = ' '.join(x for x in (course, week) if x)
             s_title = f"{label_prefix + ' · ' if label_prefix else ''}{topic} practice".strip()
             r_title = f"Review {dur_sec}s Hinglish reel · {reel_focus[:60]}"
-            planned_slots.append(dict(
-                slot_kind='study',
-                title=s_title,
-                starts_at=scheduled_dt.isoformat(timespec='seconds'),
-                starts_ist=study_timer.format_ist(scheduled_dt),
-                duration_minutes=study_mins,
-            ))
-            reel_start = scheduled_dt + timedelta(minutes=study_mins)
-            planned_slots.append(dict(
-                slot_kind='create',
-                title=r_title,
-                starts_at=reel_start.isoformat(timespec='seconds'),
-                starts_ist=study_timer.format_ist(reel_start),
-                duration_minutes=reel_mins,
-            ))
+            if total_b < min_combined_mins:
+                budget_choice_available = True
+                planned_slots.append(dict(
+                    slot_kind='study',
+                    title=s_title,
+                    starts_at=scheduled_dt.isoformat(timespec='seconds'),
+                    starts_ist=study_timer.format_ist(scheduled_dt),
+                    duration_minutes=total_b,
+                ))
+                deferred_tasks.append(
+                    f"Deferred {min_reel_mins}m Hinglish reel review on {reel_focus[:60]} "
+                    f"({total_b}m budget cannot fit both {min_study_mins}m practice and {min_reel_mins}m reel review)."
+                )
+            else:
+                if total_b == 45:
+                    study_mins = 30
+                elif total_b % 5 == 0:
+                    study_mins = max(min_study_mins, min(total_b - min_reel_mins, int(round((total_b * 2 / 3) / 5.0) * 5)))
+                else:
+                    study_mins = max(min_study_mins, min(total_b - min_reel_mins, int(round(total_b * 2 / 3))))
+                reel_mins = total_b - study_mins
+                planned_slots.append(dict(
+                    slot_kind='study',
+                    title=s_title,
+                    starts_at=scheduled_dt.isoformat(timespec='seconds'),
+                    starts_ist=study_timer.format_ist(scheduled_dt),
+                    duration_minutes=study_mins,
+                ))
+                reel_start = scheduled_dt + timedelta(minutes=study_mins)
+                planned_slots.append(dict(
+                    slot_kind='create',
+                    title=r_title,
+                    starts_at=reel_start.isoformat(timespec='seconds'),
+                    starts_ist=study_timer.format_ist(reel_start),
+                    duration_minutes=reel_mins,
+                ))
         else:
             mins = budget_minutes or 30
             kind = 'create' if (wants_create and not wants_study) else ('build' if wants_build else 'study')
@@ -287,6 +315,8 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
             ))
 
     total_slot_mins = sum(s['duration_minutes'] for s in planned_slots)
+    if budget_minutes is not None and total_slot_mins > budget_minutes:
+        raise ValueError(f'Planned {total_slot_mins} minutes exceeds available {budget_minutes} minutes.')
     conflict_row, alt_dt = (None, None)
     if planned_slots:
         conflict_row, alt_dt = find_slot_conflict(planned_slots[0]['starts_at'], total_slot_mins, existing_slots)
@@ -335,6 +365,9 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
         language=lang,
         budget_minutes=budget_minutes,
         planned_slots=planned_slots,
+        deferred_tasks=deferred_tasks,
+        budget_choice_available=budget_choice_available,
+        selected_budget_focus='study' if budget_choice_available else '',
         time_was_defaulted=time_was_defaulted,
         conflict=dict(
             id=conflict_row['id'],
@@ -357,9 +390,34 @@ def latest_command_context(db):
     row = db.execute(
         'SELECT c.id,c.active_topic,c.source_id,s.course,s.week_label,s.content '
         'FROM commands c LEFT JOIN sources s ON s.id=c.source_id '
-        "WHERE c.active_topic<>'' ORDER BY c.id DESC LIMIT 1"
+        "WHERE c.active_topic<>'' AND c.state NOT IN ('Preview','Cancelled') ORDER BY c.id DESC LIMIT 1"
     ).fetchone()
     return dict(row) if row else {}
+
+
+def cleanup_expired_previews(db, now=None, max_age_hours=PREVIEW_TTL_HOURS):
+    """Safely expire abandoned Preview commands and purge their temporary private draft notes from web_state."""
+    if not database.has_os_schema(db):
+        return 0
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    now_iso = ref_now.isoformat(timespec='seconds')
+    cutoff_iso = (ref_now - timedelta(hours=max_age_hours)).isoformat(timespec='seconds')
+    expired = db.execute(
+        "SELECT id FROM commands WHERE state='Preview' AND updated_at<%s FOR UPDATE SKIP LOCKED",
+        (cutoff_iso,),
+    ).fetchall()
+    has_ws = engine._has_web_state(db)
+    for r in expired:
+        cid = r['id']
+        db.execute(
+            "UPDATE commands SET state='Cancelled',summary='Preview expired after 24 hours without confirmation.',updated_at=%s WHERE id=%s",
+            (now_iso, cid),
+        )
+        if has_ws:
+            db.execute('DELETE FROM web_state WHERE key=%s', (f'{PREVIEW_DRAFT_PREFIX}{cid}',))
+    if has_ws:
+        db.execute('DELETE FROM web_state WHERE key LIKE %s AND updated_at<%s', (f'{PREVIEW_DRAFT_PREFIX}%', cutoff_iso))
+    return len(expired)
 
 
 def compute_idempotency_key(raw_command, notes_text, day_iso):
@@ -387,10 +445,11 @@ def submit_command(
         raise ValueError('Enter a command or lecture notes.')
     ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
     now_iso = ref_now.isoformat(timespec='seconds')
+    cleanup_expired_previews(db, now=ref_now)
 
     idem = explicit_key.strip() if explicit_key else compute_idempotency_key(clean_raw, supplied_notes, ref_now.date().isoformat())
     existing_cmd = db.execute('SELECT * FROM commands WHERE idempotency_key=%s', (idem,)).fetchone()
-    if existing_cmd and existing_cmd['state'] != 'Preview':
+    if existing_cmd and existing_cmd['state'] not in ('Preview', 'Cancelled'):
         return dict(command_id=existing_cmd['id'], deduplicated=True, plan=existing_cmd['parsed_plan'], state=existing_cmd['state'])
 
     existing_slots = [dict(r) for r in db.execute("SELECT * FROM schedule_slots WHERE status IN ('Planned','Started')").fetchall()]
@@ -416,11 +475,17 @@ def submit_command(
 
     plan_for_db = {k: v for k, v in plan.items() if k != 'notes'}
     plan_for_db['has_notes'] = bool(plan['notes'] or plan['reusable_source_id'])
+    plan_for_db['source_kind'] = source_kind
+    plan_for_db['origin_label'] = origin_label
 
     if preview_only:
+        prev_rev = int((existing_cmd['parsed_plan'] or {}).get('preview_revision') or 0) if existing_cmd else 0
+        rev = prev_rev + 1
+        plan_for_db['preview_revision'] = rev
+        plan_for_db['previewed_at'] = now_iso
         if existing_cmd:
             db.execute(
-                "UPDATE commands SET raw_input=%s,parsed_plan=%s,active_topic=%s,state='Preview',updated_at=%s WHERE id=%s",
+                "UPDATE commands SET raw_input=%s,parsed_plan=%s,active_topic=%s,state='Preview',summary='Preview ready — review actions below.',updated_at=%s WHERE id=%s",
                 (clean_raw, Jsonb(plan_for_db), plan['topic'], now_iso, existing_cmd['id']),
             )
             cid = existing_cmd['id']
@@ -430,7 +495,28 @@ def submit_command(
                 "VALUES(%s,%s,%s,%s,'Preview',%s,%s,%s) RETURNING id",
                 (idem, clean_raw, Jsonb(plan_for_db), plan['topic'], 'Preview ready — review actions below.', now_iso, now_iso),
             ).fetchone()['id']
+        if engine._has_web_state(db):
+            draft_key = f'{PREVIEW_DRAFT_PREFIX}{cid}'
+            if plan['notes']:
+                draft_payload = dict(
+                    command_id=cid,
+                    revision=rev,
+                    notes=plan['notes'],
+                    source_kind=source_kind,
+                    origin_label=origin_label,
+                    created_at=now_iso,
+                )
+                db.execute(
+                    'INSERT INTO web_state(key,payload,updated_at) VALUES(%s,%s,%s) '
+                    'ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload,updated_at=EXCLUDED.updated_at',
+                    (draft_key, Jsonb(draft_payload), now_iso),
+                )
+            else:
+                db.execute('DELETE FROM web_state WHERE key=%s', (draft_key,))
         return dict(command_id=cid, deduplicated=False, plan=plan_for_db, state='Preview')
+
+    if existing_cmd and engine._has_web_state(db):
+        db.execute('DELETE FROM web_state WHERE key=%s', (f"{PREVIEW_DRAFT_PREFIX}{existing_cmd['id']}",))
 
     # 1. Store source ONCE (or reuse active follow-up source)
     source_id = plan['reusable_source_id']
@@ -518,7 +604,8 @@ def _queue_jobs_for_plan(db, cid, source_id, source_content, plan):
             command_id=cid,
             source_id=source_id,
         )
-        rules_engine.record_rule_outcome(db, 'concept_to_reel', f'Queued reel for {plan.get("topic", "topic")}')
+        if rules_engine.is_rule_enabled(db, 'concept_to_reel'):
+            rules_engine.record_rule_outcome(db, 'concept_to_reel', f'Queued reel for {plan.get("topic", "topic")}')
     if plan.get('wants_build'):
         build_src = (source_content or plan.get('command_text', ''))[:23900]
         engine.queue(
@@ -535,6 +622,179 @@ def _queue_jobs_for_plan(db, cid, source_id, source_content, plan):
             requested_provider=eff['route']['review'],
             command_id=cid,
             source_id=source_id,
+        )
+
+
+def confirm_preview_command(db, command_id, revision, use_suggested_slot=False, task_choice='', now=None):
+    """Confirm a Preview command by authenticated ID & revision, keeping private notes, stable IST time, and conflict checks."""
+    if not database.has_os_schema(db):
+        raise ValueError('Migration 008 is required to confirm commands.')
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    now_iso = ref_now.isoformat(timespec='seconds')
+    cleanup_expired_previews(db, now=ref_now)
+
+    cid = int(command_id or 0)
+    cmd = db.execute('SELECT * FROM commands WHERE id=%s FOR UPDATE', (cid,)).fetchone()
+    if not cmd:
+        raise ValueError('Preview command not found.')
+    plan = dict(cmd.get('parsed_plan') or {})
+    expected_rev = int(plan.get('preview_revision') or 1)
+    given_rev = int(revision or 0)
+
+    # Idempotent handling for double-clicks and POST refreshes
+    if cmd['state'] in ('Active', 'NeedsInput', 'Completed', 'PartialFailure'):
+        if given_rev == expected_rev:
+            return dict(command_id=cid, deduplicated=True, plan=plan, state=cmd['state'])
+        raise ValueError('Command was already confirmed under a newer revision.')
+    if cmd['state'] != 'Preview':
+        raise ValueError('This preview expired or was cancelled. Submit a new preview.')
+    if given_rev != expected_rev:
+        raise ValueError('Preview revision mismatch — reload /today to review the latest plan before confirming.')
+
+    # Apply optional user choice on small time-budget trade-offs if present
+    if task_choice in ('study', 'create') and plan.get('budget_choice_available'):
+        plan = _apply_small_budget_choice(plan, task_choice)
+
+    slots_to_book = [dict(s) for s in (plan.get('planned_slots') or ())]
+    if slots_to_book:
+        if use_suggested_slot and plan.get('conflict') and plan['conflict'].get('suggested_starts_at'):
+            cursor = study_timer.parse_ts(plan['conflict']['suggested_starts_at'])
+            rebuilt = []
+            for sl in slots_to_book:
+                rebuilt.append({
+                    **sl,
+                    'starts_at': cursor.isoformat(timespec='seconds'),
+                    'starts_ist': study_timer.format_ist(cursor),
+                })
+                cursor = cursor + timedelta(minutes=int(sl['duration_minutes']))
+            slots_to_book = rebuilt
+            plan['planned_slots'] = rebuilt
+            plan['conflict_resolved_to'] = rebuilt[0]['starts_ist']
+            plan['conflict'] = None
+
+        first_start = study_timer.parse_ts(slots_to_book[0]['starts_at'])
+        if first_start < ref_now:
+            raise ValueError(
+                f"Previewed slot ({study_timer.format_ist(first_start)}) has already passed. "
+                f"Run a fresh preview with an updated time."
+            )
+
+        existing_slots = [dict(r) for r in db.execute("SELECT * FROM schedule_slots WHERE status IN ('Planned','Started')").fetchall()]
+        total_slot_mins = sum(int(s['duration_minutes']) for s in slots_to_book)
+        conflict_row, alt_dt = find_slot_conflict(slots_to_book[0]['starts_at'], total_slot_mins, existing_slots)
+        if conflict_row:
+            plan['conflict'] = dict(
+                id=conflict_row['id'],
+                title=conflict_row['title'],
+                starts_ist=study_timer.format_ist(conflict_row['starts_at']),
+                duration_minutes=conflict_row['duration_minutes'],
+                suggested_starts_at=alt_dt.isoformat(timespec='seconds') if alt_dt else '',
+                suggested_starts_ist=study_timer.format_ist(alt_dt) if alt_dt else '',
+            )
+        else:
+            plan['conflict'] = None
+            plan['planned_slots'] = slots_to_book
+
+    source_content = ''
+    source_kind = plan.get('source_kind') or 'notes'
+    origin_label = plan.get('origin_label') or 'Today omnibox'
+    if engine._has_web_state(db):
+        draft_key = f'{PREVIEW_DRAFT_PREFIX}{cid}'
+        drow = db.execute('SELECT payload FROM web_state WHERE key=%s', (draft_key,)).fetchone()
+        if drow and isinstance(drow.get('payload'), dict):
+            source_content = str(drow['payload'].get('notes') or '').strip()
+            source_kind = drow['payload'].get('source_kind') or source_kind
+            origin_label = drow['payload'].get('origin_label') or origin_label
+        db.execute('DELETE FROM web_state WHERE key=%s', (draft_key,))
+
+    source_id = plan.get('reusable_source_id')
+    if source_content:
+        lecture_label = ' · '.join(x for x in (plan.get('course'), plan.get('week_label'), plan.get('topic')) if x) or plan.get('topic') or 'Lecture notes'
+        source_id = engine.store_source(
+            db,
+            source_content,
+            lecture_title=lecture_label,
+            course=plan.get('course', ''),
+            week_label=plan.get('week_label', ''),
+            source_kind=source_kind,
+            origin_label=origin_label,
+        )
+    elif source_id:
+        s_row = db.execute('SELECT content FROM sources WHERE id=%s', (source_id,)).fetchone()
+        source_content = s_row['content'] if s_row else ''
+
+    missing_notes = bool(plan.get('missing_notes') and not source_content and not source_id)
+    plan['missing_notes'] = missing_notes
+    plan['has_notes'] = bool(source_content or source_id)
+
+    state = 'NeedsInput' if missing_notes else 'Active'
+    summary_msg = (
+        'Reserved independent schedule steps; paste or attach your lecture notes once to start Study/Reel drafts.'
+        if missing_notes
+        else 'Plan active — source linked across requested modules.'
+    )
+    db.execute(
+        'UPDATE commands SET parsed_plan=%s,source_id=%s,state=%s,summary=%s,updated_at=%s WHERE id=%s',
+        (Jsonb(plan), source_id, state, summary_msg, now_iso, cid),
+    )
+
+    if slots_to_book and not plan.get('conflict'):
+        existing_cmd_slots = db.execute('SELECT count(*) AS n FROM schedule_slots WHERE command_id=%s', (cid,)).fetchone()['n']
+        if not existing_cmd_slots:
+            for sl in slots_to_book:
+                db.execute(
+                    'INSERT INTO schedule_slots(command_id,source_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) '
+                    "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
+                    (cid, source_id, sl['slot_kind'], sl['title'], sl['starts_at'], sl['duration_minutes'], cmd['raw_input'][:200], now_iso),
+                )
+
+    if not missing_notes:
+        _queue_jobs_for_plan(db, cid, source_id, source_content, plan)
+    return dict(command_id=cid, deduplicated=False, plan=plan, state=state)
+
+
+def _apply_small_budget_choice(plan, task_choice):
+    updated = dict(plan)
+    slots = [dict(s) for s in (updated.get('planned_slots') or ())]
+    if not slots:
+        return updated
+    sl = slots[0]
+    course_prefix = ' '.join(x for x in (updated.get('course'), updated.get('week_label')) if x)
+    topic = updated.get('topic', 'Study session')
+    dur_sec = updated.get('duration_sec', 30)
+    reel_focus = updated.get('reel_focus', topic)
+    if task_choice == 'create':
+        sl['slot_kind'] = 'create'
+        sl['title'] = f"Review {dur_sec}s Hinglish reel · {reel_focus[:60]}"
+        updated['deferred_tasks'] = [f"Deferred {course_prefix + ' · ' if course_prefix else ''}{topic} practice (insufficient {sl['duration_minutes']}m budget for both tasks)"]
+    else:
+        sl['slot_kind'] = 'study'
+        sl['title'] = f"{course_prefix + ' · ' if course_prefix else ''}{topic} practice".strip()
+        updated['deferred_tasks'] = [f"Deferred {dur_sec}s Hinglish reel review on {reel_focus[:60]} (insufficient {sl['duration_minutes']}m budget for both tasks)"]
+    updated['planned_slots'] = [sl]
+    updated['selected_budget_focus'] = task_choice
+    return updated
+
+
+def switch_command_budget_choice(db, command_id, task_choice, now=None):
+    """Switch the single booked slot on a small-budget (<25m) command between Study practice and Reel review without overbooking."""
+    if task_choice not in ('study', 'create'):
+        raise ValueError('Choose study or create for small-budget slot focus.')
+    row = db.execute('SELECT * FROM commands WHERE id=%s FOR UPDATE', (int(command_id),)).fetchone()
+    if not row:
+        raise ValueError('Command not found.')
+    plan = dict(row.get('parsed_plan') or {})
+    if not plan.get('budget_choice_available'):
+        raise ValueError('Both tasks already fit within this command budget.')
+    plan = _apply_small_budget_choice(plan, task_choice)
+    ts = (study_timer.parse_ts(now) if now is not None else study_timer.now_ist()).isoformat(timespec='seconds')
+    db.execute('UPDATE commands SET parsed_plan=%s,updated_at=%s WHERE id=%s', (Jsonb(plan), ts, row['id']))
+    slots = plan.get('planned_slots') or ()
+    if slots:
+        sl = slots[0]
+        db.execute(
+            "UPDATE schedule_slots SET slot_kind=%s,title=%s WHERE command_id=%s AND status='Planned'",
+            (sl['slot_kind'], sl['title'], row['id']),
         )
 
 
