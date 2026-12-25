@@ -113,6 +113,37 @@ class OmniboxUnitTests(unittest.TestCase):
         self.assertEqual(conf_plan['conflict']['id'], 99)
         self.assertNotEqual(conf_plan['conflict']['suggested_starts_ist'], '2026-12-26 19:00:00 IST')
 
+    def test_whole_time_budget_only_just_combined_hours_minutes_and_unclear_wording(self):
+        notes = 'LEFT JOIN preserves all left rows even without any right match.'
+        wording_cases = (
+            ('I have 15 minutes tomorrow.', 15, False),
+            ('I have only 15 minutes tomorrow.', 15, False),
+            ('I have just 15 minutes tomorrow.', 15, False),
+            ('I only have 20 mins tomorrow.', 20, False),
+            ('I have 1 hour 30 minutes tomorrow.', 90, False),
+            ('I have only 1 hour and 30 minutes tomorrow.', 90, False),
+            ('I have an hour and a half tomorrow.', 90, False),
+            ('I have half an hour tomorrow.', 30, False),
+            ('I have only a little time tomorrow.', None, True),
+            ('I have 15 or 30 minutes tomorrow.', None, True),
+            ('I am short on time tomorrow.', None, True),
+        )
+        for phrase, expected_mins, expect_unclear in wording_cases:
+            cmd = (
+                'I finished DBMS Week 3 on SQL joins. Here are my notes. Record the lecture, prepare revision questions, '
+                'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on LEFT JOIN. ' + phrase
+            )
+            plan = omnibox.parse_command(cmd, supplied_notes=notes, now='2026-12-26T10:00:00+05:30')
+            # Reel's 30-second duration stays completely separate from study time budget
+            self.assertEqual(plan['duration_sec'], 30)
+            self.assertEqual(plan['budget_minutes'], expected_mins, f'Mismatch on {phrase!r}')
+            self.assertEqual(plan['budget_unclear'], expect_unclear, f'Unclear flag mismatch on {phrase!r}')
+            if expect_unclear:
+                self.assertEqual(plan['planned_slots'], [])
+                self.assertTrue(plan['budget_prompt'])
+            else:
+                self.assertEqual(sum(s['duration_minutes'] for s in plan['planned_slots']), expected_mins)
+
 
 if __name__ == '__main__':
     unittest.main()

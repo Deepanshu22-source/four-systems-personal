@@ -184,9 +184,11 @@ def jobs(db,form,field,h,args=None,form_data=None):
         html+='<div class="row">'
         if state=='Draft': html+=form('accept',i)+'<button>Approve and import</button></form>'
         if state in ('Paused','UnknownOutcome','Failed'):
-            worker_prov=cfg['route'][job['kind']]
-            if state=='Paused' and not job['demo'] and worker_prov!=req_prov and 'Route conflict' in (job.get('detail') or ''):
+            worker_prov=engine._mac_allowed_provider(db,job['kind'])
+            if state=='Paused' and not job['demo'] and 'Route conflict' in (job.get('detail') or ''):
                 html+=form('approve_route',i)+f'<button>Approve switch to {h(worker_prov)} &amp; queue</button></form>'
+                html+='<a class="btn alt" href="/rules">Change preference in Rules</a>'
+                html+=form('cancel',i)+'<button class="alt">Cancel job</button></form>'
             retry_lbl='Confirm &amp; retry (outcome was unknown)' if state=='UnknownOutcome' else 'Queue again'
             html+=form('retry',i)+f'<button class="alt">{retry_lbl}</button></form>'
         if state in {'Paused','Queued','Draft','UnknownOutcome','Failed','NeedsInput','Sample'}:

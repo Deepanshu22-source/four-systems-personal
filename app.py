@@ -167,6 +167,9 @@ def save(db, data):
     if action=='command_budget_choice':
         omnibox.switch_command_budget_choice(db,ident,required('task_choice'))
         return f'/today#cmd-{ident}'
+    if action=='command_supply_budget':
+        omnibox.supply_missing_budget(db,ident,required('budget_minutes'))
+        return f'/today#cmd-{ident}'
     if action=='slot_status':
         st=required('status')
         if st not in ('Planned','Started','Completed','Overdue','Deferred','Blocked','Cancelled'):
@@ -1520,7 +1523,7 @@ def review(db,ident,args=None):
     return grid(left,right+'</section>')
 
 def page_for_action(action):
-    if action in {'omnibox','omnibox_confirm','command_supply_notes','command_accept_alt','command_budget_choice','slot_status'}:
+    if action in {'omnibox','omnibox_confirm','command_supply_notes','command_accept_alt','command_budget_choice','command_supply_budget','slot_status'}:
         return 'today'
     if action in {'toggle_rule','save_mode_controls'}:
         return 'rules'

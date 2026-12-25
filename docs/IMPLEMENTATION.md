@@ -7,7 +7,8 @@
   - Verified Git history on `main`:
     - `c1a3219`: Post-audit hardening (`007_audit_hardening.sql`, IST date consistency, inline error preservation).
     - `cfcb637`: Personal AI OS upgrade merged into `main` (`008_personal_os.sql`, `Today`, `Rules`, `omnibox.py`, `rules_engine.py`, `today_view.py`, multi-worker leases).
-    - Current local working tree on `main` (post-`cfcb637`): Implements all **7 post-review repairs** locally with `0` live AI calls, `0` pushes, and `0` production database/deployment changes.
+    - `f0277a9`: First 7 post-review repairs committed on `main`.
+    - Current local working tree above `f0277a9`: Implements the **4 follow-up release repairs** (web vs. Mac provider conflict holds, per-file savepoint isolation for invalid inbox files, per-command job identities with validated cache reuse across consecutive IST days, and full time-budget parsing including `"only"`, `"just"`, combined hours/minutes, and unclear budget prompts) with `0` live AI calls and no push, deploy, or production database changes in this pass.
   - Installed local tooling verified on this Mac:
     - Python `3.13.7` virtualenv (`.venv`) with `psycopg 3.3.11` and `Pillow 13.0.0`
     - Official Antigravity CLI (`agy`)
@@ -56,6 +57,6 @@
 
 ## 3. Automated Test Results (Disposable Loopback Only · `0` Live Provider Calls)
 
-- `python3 -m unittest -v` → **`32 / 32` unit tests passed (`0` live AI calls)**
-- `python3 local_tests.py` → **`31 / 31` PostgreSQL 18 integration tests passed** (including real populated `007` → `008` upgrade, rollback on simulated failure, fresh setup, and `Private schema access checks passed`)
-- Submitted web forms on `/today` (`Preview → Confirm` with notes and small-budget choice) and `/rules` (pause, `0` cap, acknowledgement banner, rule switches, dry-run) verified in a real browser including mobile viewport on a disposable loopback server.
+- `python3 -m unittest -v` → **`33 / 33` unit tests passed (`0` live AI calls)**
+- `python3 local_tests.py` → **`35 / 35` PostgreSQL 18 integration tests passed** (including all 7 earlier repairs, all 4 follow-up repairs, real populated `007` → `008` upgrade, rollback on simulated failure, fresh setup, and `Private schema access checks passed`)
+- `python3 recheck_four_systems.py` → **`5 / 5` release recheck tests passed** (`0` live AI calls)

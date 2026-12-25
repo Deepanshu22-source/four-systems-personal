@@ -1,6 +1,7 @@
 """A single local worker with renewable leases, 3 provider modes, and 0-cost local fallbacks."""
 import datetime as dt, json, re, hashlib, fcntl, os, shutil, socket, subprocess, uuid
 from pathlib import Path
+import psycopg
 from psycopg.types.json import Jsonb
 from contracts import rules,validate,display,instruction,example,format_pdf_pages
 import providers,database,study_timer,rules_engine
@@ -13,6 +14,7 @@ SECRET_RE=re.compile(r'(?i)(-----BEGIN [A-Z ]*PRIVATE KEY|sk-[a-z0-9_-]{22,}|(?:
 CODE_ROOT=Path(__file__).resolve().parent
 BASE=CODE_ROOT
 ROUTE=dict(study='agy',build='codex',create='agy',review='codex')
+PROVIDER_LABELS={'agy':'Antigravity','codex':'Codex'}
 DEFAULT=dict(
     mode='local_only',
     paused=False,
@@ -166,47 +168,73 @@ def _locally_allowed_providers(local_cfg):
     return allowed
 
 def resolve_dispatch_controls(db,local_cfg=None):
-    """Merge local settings.json with web owner_controls: pause if either paused, lower cap wins, never escalate local permissions, fail closed on read error."""
+    """Merge local settings.json with web owner_controls: pause if either paused, lower cap wins, keep local allowed routes, fail closed on read error."""
     if local_cfg is None:
         try:
             local=settings()
         except Exception:
             held={**DEFAULT,'mode':'local_only','paused':True,'daily_limit':0,'enable':[]}
-            return held,dict(ok=False,hold_reason='Unreadable local settings.json; holding dispatch.',ack_revision=0,remote_present=False)
+            return held,dict(ok=False,hold_reason='Unreadable local settings.json; holding dispatch.',ack_revision=0,remote_present=False,ctrl={'present':False,'ok':False,'payload':{}})
     else:
         local=dict(local_cfg)
+        if local.get('mode')=='antigravity_only':
+            local['route']={k:'agy' for k in rules}
+        else:
+            local['route']={**ROUTE,**(local.get('route') or {})}
     ctrl=read_owner_controls(db)
     if not ctrl['ok']:
         held={**local,'paused':True,'daily_limit':0,'enable':[]}
-        return held,dict(ok=False,hold_reason=ctrl['error'],ack_revision=0,remote_present=ctrl['present'])
+        return held,dict(ok=False,hold_reason=ctrl['error'],ack_revision=0,remote_present=ctrl['present'],ctrl=ctrl)
     if not ctrl['present']:
-        return local,dict(ok=True,hold_reason='',ack_revision=0,remote_present=False)
+        return local,dict(ok=True,hold_reason='',ack_revision=0,remote_present=False,ctrl=ctrl)
     rem=ctrl['payload']
     eff={**local}
     eff['paused']=bool(local.get('paused')) or bool(rem.get('paused'))
     eff['daily_limit']=min(int(local['daily_limit']),int(rem['daily_limit']))
     rem_enable=[] if rem.get('mode')=='local_only' else list(rem.get('enable',[]))
     eff['enable']=[k for k in local['enable'] if k in rem_enable]
+    # Keep the Mac worker's local route per workflow intact; never force agy/codex over a different local route.
+    eff['route']=dict(local['route'])
     if local.get('mode')=='local_only' or rem.get('mode')=='local_only':
         eff['mode']='local_only'
         eff['enable']=[]
-    elif local.get('mode')=='antigravity_only' or rem.get('mode')=='antigravity_only':
-        eff['mode']='antigravity_only'
-        eff['route']={k:'agy' for k in rules}
     else:
-        eff['mode']='custom'
-        allowed_provs=_locally_allowed_providers(local)
-        merged_route=dict(local['route'])
-        for k in rules:
-            want_p=rem['route'].get(k)
-            if want_p in allowed_provs:
-                merged_route[k]=want_p
-        eff['route']=merged_route
+        eff['mode']=local.get('mode','custom')
     if isinstance(rem.get('quiet_hours'),str) and rem['quiet_hours'].strip():
         eff['quiet_hours']=rem['quiet_hours'].strip()
     if type(rem.get('daily_budget_minutes')) is int and 10<=rem['daily_budget_minutes']<=720:
         eff['daily_budget_minutes']=rem['daily_budget_minutes']
-    return eff,dict(ok=True,hold_reason='',ack_revision=ctrl['revision'],remote_present=True)
+    return eff,dict(ok=True,hold_reason='',ack_revision=ctrl['revision'],remote_present=True,ctrl=ctrl)
+
+def check_workflow_route_conflict(kind,local_cfg,ctrl,requested_provider='',target_provider='',route_approved=0):
+    """Compare requested/web provider against the provider allowed locally on the Mac for this workflow."""
+    if not local_cfg:
+        return 'Unreadable local settings.json; holding dispatch.'
+    local_route={k:'agy' for k in rules} if local_cfg.get('mode')=='antigravity_only' else {**ROUTE,**(local_cfg.get('route') or {})}
+    local_prov=local_route[kind]
+    web_prov=None
+    if ctrl and ctrl.get('present') and ctrl.get('ok'):
+        rem=ctrl['payload']
+        rem_route={k:'agy' for k in rules} if rem.get('mode')=='antigravity_only' else rem.get('route',{})
+        if rem_route.get(kind) in ('agy','codex'):
+            web_prov=rem_route[kind]
+    if route_approved:
+        approved_target=target_provider if target_provider in ('agy','codex') else local_prov
+        if approved_target==local_prov:
+            return ''
+        wanted=approved_target
+    else:
+        wanted=requested_provider if requested_provider in ('agy','codex') else (web_prov or local_prov)
+        if wanted==local_prov and web_prov in ('agy','codex') and web_prov!=local_prov:
+            wanted=web_prov
+        if wanted==local_prov:
+            return ''
+    mac_lbl=PROVIDER_LABELS.get(local_prov,local_prov)
+    web_lbl=PROVIDER_LABELS.get(wanted,wanted)
+    return (
+        f'{kind.title()} is on hold. The Mac allows {mac_lbl} and the web requests {web_lbl}. '
+        f'(Route conflict: requested {wanted}, Mac allows {local_prov}.)'
+    )
 
 def record_worker_heartbeat(db,cfg=None,now=None,succeeded=False,ack_revision=None,hold_reason='',local_cfg=None):
     cfg=cfg or settings()
@@ -242,6 +270,7 @@ def record_worker_heartbeat(db,cfg=None,now=None,succeeded=False,ack_revision=No
         local_paused=bool(loc.get('paused')),
         local_daily_limit=int(loc.get('daily_limit',cfg['daily_limit'])),
         local_enable=list(loc.get('enable',cfg['enable'])),
+        local_route=dict(loc.get('route',cfg['route'])),
         pending_count=int(pending),
     )
     db.execute(
@@ -471,16 +500,43 @@ def put(db,kind,label,source,demo=False,key=None,requested_provider=None,command
             (kind,label,fingerprint,source,'Sample' if demo else 'Queued',
              req_prov,req_prov,exec_prov,result,study_timer.today_ist().isoformat(),int(demo)),
         )
-    row=db.execute('SELECT id,command_id FROM jobs WHERE fingerprint=%s',(fingerprint,)).fetchone()
+    row=db.execute('SELECT id,command_id,state,result FROM jobs WHERE fingerprint=%s',(fingerprint,)).fetchone()
     if database.has_os_schema(db) and command_id and row and not row.get('command_id'):
         db.execute('UPDATE jobs SET command_id=%s,source_id=COALESCE(source_id,%s) WHERE id=%s',(command_id,source_id,row['id']))
+    # For per-command operations, reuse an already-validated Draft/Accepted output immediately without moving earlier command links or calling a model.
+    if database.has_os_schema(db) and not demo and command_id and row and row['state']=='Queued' and cache_key:
+        try:
+            loc_cfg=settings() if not database.is_cloud() else None
+        except Exception:
+            loc_cfg=None
+        conflict='' if database.is_cloud() else check_workflow_route_conflict(kind,loc_cfg,read_owner_controls(db),requested_provider=req_prov)
+        if not conflict:
+            hit=db.execute(
+                "SELECT result FROM jobs WHERE prompt_cache_key=%s AND state IN ('Draft','Accepted') AND result<>'' AND id<>%s ORDER BY id DESC LIMIT 1",
+                (cache_key,row['id']),
+            ).fetchone()
+            if hit:
+                try:
+                    validate(kind,json.loads(hit['result']),source)
+                    db.execute(
+                        "UPDATE jobs SET result=%s,state='Draft',provider=%s,executed_provider=%s,prompt_cache_key=%s,"
+                        "detail='Reused verified cache for identical source & route (0 launches spent).' WHERE id=%s AND state='Queued'",
+                        (hit['result'],req_prov,req_prov,cache_key,row['id']),
+                    )
+                    if not database.is_cloud():
+                        full_row=db.execute('SELECT * FROM jobs WHERE id=%s',(row['id'],)).fetchone()
+                        try: export(full_row,False)
+                        except Exception: pass
+                except Exception:
+                    pass
     return row['id']
 
-def queue(db,kind,text,label='Dashboard',requested_provider=None,command_id=None,source_id=None):
+def queue(db,kind,text,label='Dashboard',requested_provider=None,command_id=None,source_id=None,key=None):
     if kind=='review':
         from app import summary
         text=summary(db)+'\nAvailability and reflection\n'+text
-    return put(db,kind,label,text,requested_provider=requested_provider,command_id=command_id,source_id=source_id)
+    eff_key=key if key is not None else (f'cmd:{command_id}:{kind}' if command_id else None)
+    return put(db,kind,label,text,key=eff_key,requested_provider=requested_provider,command_id=command_id,source_id=source_id)
 
 def extract_uploaded_bytes(filename, raw_bytes):
     """Extract clean UTF-8 text from an authenticated file upload (.txt, .md, .diff, .patch, .pdf)."""
@@ -522,8 +578,32 @@ def read_source(f):
         return format_pdf_pages(r.stdout)
     return f.read_text(encoding='utf-8')
 
+def validate_inbox_content(db,kind,filename,raw_text):
+    """Validate complete inbox text before creating any source or job record; never silently truncate code diffs."""
+    measured=len(raw_text)
+    if not raw_text.strip():
+        raise ValueError(
+            f'{filename} rejected: measured {measured:,} characters (0 non-whitespace characters; limit is 1 to 24,000 characters). '
+            f'Add valid text content or remove {filename} from inbox/{kind}.'
+        )
+    if kind=='review':
+        from app import summary
+        prefix=summary(db)+'\nAvailability and reflection\n'
+        total_len=len(prefix)+measured
+        avail=max(1,24000-len(prefix))
+        if total_len>24000:
+            raise ValueError(
+                f'{filename} rejected: measured {measured:,} characters ({total_len:,} including 7-day summary; limit is 24,000 total / {avail:,} reflection characters). '
+                f'Shorten {filename} to <= {avail:,} characters.'
+            )
+    elif kind!='study' and measured>24000:
+        raise ValueError(
+            f'{filename} rejected: measured {measured:,} characters (limit is 24,000 characters for {kind}). '
+            f'Narrow or split {filename} to <= 24,000 characters (code diffs are never silently truncated).'
+        )
+
 def eligible_inbox_items(db):
-    """Inspect inbox folders for files whose automation rule is enabled without modifying state."""
+    """Inspect inbox folders for valid, unqueued files whose automation rule is enabled without modifying state."""
     import time
     items=[]
     problems=[]
@@ -539,27 +619,58 @@ def eligible_inbox_items(db):
                 if time.time()-f.stat().st_mtime<3: continue
                 text=read_source(f)
                 sig=hashlib.sha256(text.strip().encode()).hexdigest()
-                if not db.execute('SELECT 1 FROM jobs WHERE kind=%s AND label=%s AND demo=0',(k,'Inbox '+sig)).fetchone():
-                    items.append((k,rules_engine.INBOX_RULE_MAP.get(k,''),f,text,sig))
+                if db.execute('SELECT 1 FROM jobs WHERE kind=%s AND label=%s AND demo=0',(k,'Inbox '+sig)).fetchone():
+                    continue
+                validate_inbox_content(db,k,f.name,text)
+                items.append((k,rules_engine.INBOX_RULE_MAP.get(k,''),f,text,sig))
             except (ValueError,OSError,subprocess.TimeoutExpired) as e:
-                problems.append(f'{f.name} — {e}')
+                msg=str(e)
+                problems.append(msg if msg.startswith(f.name) else f'{f.name} — {msg}')
     return items,problems
 
 def scan(db):
+    """Scan enabled inbox folders using a per-file database savepoint so rejected items roll back independently."""
+    import time
     has_os=database.has_os_schema(db)
-    items,problems=eligible_inbox_items(db)
-    for k,rkey,f,text,sig in items:
-        sid=store_source(db,text[:24000],lecture_title=f.stem,source_kind='pdf' if f.suffix.lower()=='.pdf' else 'notes',origin_label='Inbox '+f.name) if has_os else None
-        # Split oversized inbox lectures cleanly instead of dropping sections
-        if len(text)>24000 and k=='study':
-            chunks=_split_into_bounded_chunks(text,22000)
-            for idx,ch in enumerate(chunks,1):
-                part_sig=hashlib.sha256((sig+f':part{idx}').encode()).hexdigest()
-                queue(db,k,ch,f'Inbox {sig}' if idx==1 else f'Inbox {part_sig}',source_id=sid)
-        else:
-            queue(db,k,text,'Inbox '+sig,source_id=sid)
-        if has_os and rkey:
-            rules_engine.record_rule_outcome(db,rkey,f'Queued {f.name}')
+    problems=[]
+    for k in rules:
+        if not rules_engine.inbox_kind_eligible(db,k):
+            continue
+        inbox_dir=BASE/'inbox'/k
+        if not inbox_dir.exists():
+            continue
+        rkey=rules_engine.INBOX_RULE_MAP.get(k,'')
+        for f in sorted(inbox_dir.iterdir()):
+            if f.name.startswith('.') or f.suffix.lower() not in {'.txt','.md','.pdf','.diff','.patch'}:
+                continue
+            try:
+                if time.time()-f.stat().st_mtime<3:
+                    continue
+                # Per-file savepoint guarantees zero partial sources/jobs if validation or insert fails,
+                # while genuine database outages (OperationalError / InterfaceError) propagate separately.
+                with db.transaction():
+                    text=read_source(f)
+                    sig=hashlib.sha256(text.strip().encode()).hexdigest()
+                    if text.strip() and db.execute('SELECT 1 FROM jobs WHERE kind=%s AND label=%s AND demo=0',(k,'Inbox '+sig)).fetchone():
+                        continue
+                    validate_inbox_content(db,k,f.name,text)
+                    chunks=None
+                    if len(text)>24000 and k=='study':
+                        chunks=_split_into_bounded_chunks(text,22000)
+                        if not chunks or any(not c.strip() or len(c)>24000 for c in chunks):
+                            raise ValueError(f'{f.name} rejected: measured {len(text):,} characters and could not split within 24,000-character limit.')
+                    sid=store_source(db,text[:24000],lecture_title=f.stem,source_kind='pdf' if f.suffix.lower()=='.pdf' else 'notes',origin_label='Inbox '+f.name) if has_os else None
+                    if chunks is not None:
+                        for idx,ch in enumerate(chunks,1):
+                            part_sig=hashlib.sha256((sig+f':part{idx}').encode()).hexdigest()
+                            queue(db,k,ch,f'Inbox {sig}' if idx==1 else f'Inbox {part_sig}',source_id=sid)
+                    else:
+                        queue(db,k,text,'Inbox '+sig,source_id=sid)
+                    if has_os and rkey:
+                        rules_engine.record_rule_outcome(db,rkey,f'Queued {f.name}')
+            except (ValueError,OSError,subprocess.TimeoutExpired,psycopg.DataError,psycopg.IntegrityError) as e:
+                msg=str(e)
+                problems.append(msg if msg.startswith(f.name) else f'{f.name} — {msg}')
     (BASE/'outbox').mkdir(exist_ok=True)
     (BASE/'outbox'/'inbox-errors.txt').write_text('\n'.join(problems))
 
@@ -615,6 +726,16 @@ def _sync_command_state(db, command_id):
         (new_state,study_timer.now_ist().isoformat(timespec='seconds'),command_id,'NeedsInput'),
     )
 
+def _mac_allowed_provider(db, kind):
+    if not database.is_cloud():
+        try:
+            return settings()['route'][kind]
+        except Exception:
+            return ROUTE[kind]
+    ws=worker_status(db).get('payload') or {}
+    lroute=ws.get('local_route') or ws.get('route') or ROUTE
+    return lroute.get(kind,ROUTE[kind])
+
 def decide(db,i,action,selected_indices=None,selected_cards=None,selected_mcqs=None,goal_actions=None):
     from app import save
     row=db.execute('SELECT * FROM jobs WHERE id=%s FOR UPDATE',(i,)).fetchone()
@@ -622,12 +743,26 @@ def decide(db,i,action,selected_indices=None,selected_cards=None,selected_mcqs=N
     state=row['state']
     has_os=database.has_os_schema(db)
     if action=='retry' and state in ('Paused','Failed','UnknownOutcome'):
-        if has_os:
+        # If owner resolved a web/Mac route conflict in Rules before retrying, update active target provider while keeping requested_provider in history.
+        mac_p=_mac_allowed_provider(db,row['kind'])
+        ctrl=read_owner_controls(db)
+        web_p=None
+        if ctrl['present'] and ctrl['ok']:
+            rem=ctrl['payload']
+            rem_r={k:'agy' for k in rules} if rem.get('mode')=='antigravity_only' else rem.get('route',{})
+            web_p=rem_r.get(row['kind'])
+        if 'Route conflict' in (row.get('detail') or '') and web_p==mac_p:
+            if has_os:
+                db.execute("UPDATE jobs SET state='Queued',provider=%s,route_approved=1,detail='',dispatch_uncertain=0,lease_owner='',lease_expires_at=NULL WHERE id=%s",(mac_p,i))
+            else:
+                db.execute("UPDATE jobs SET state='Queued',provider=%s,route_approved=1,detail='' WHERE id=%s",(mac_p,i))
+        elif has_os:
             db.execute("UPDATE jobs SET state='Queued',detail='',dispatch_uncertain=0,lease_owner='',lease_expires_at=NULL WHERE id=%s",(i,))
         else:
             db.execute("UPDATE jobs SET state='Queued',detail='' WHERE id=%s",(i,))
     elif action=='approve_route' and state=='Paused' and not row['demo']:
-        db.execute("UPDATE jobs SET state='Queued',route_approved=1,detail='' WHERE id=%s",(i,))
+        mac_p=_mac_allowed_provider(db,row['kind'])
+        db.execute("UPDATE jobs SET state='Queued',provider=%s,route_approved=1,detail='' WHERE id=%s",(mac_p,i))
     elif action=='cancel' and state in ('Queued','Paused','NeedsInput','UnknownOutcome'):
         db.execute("UPDATE jobs SET state='Cancelled' WHERE id=%s",(i,))
     elif action=='dismiss' and state in ['Draft','Queued','Paused','Failed','UnknownOutcome','NeedsInput','Sample']:
@@ -904,11 +1039,13 @@ def step(db,gen=None,worker_id=None,now=None):
                         skip_job=True
                     else:
                         req_prov=row.get('requested_provider') or row['provider']
-                        if req_prov!=name and not row.get('route_approved'):
-                            conflict_msg=(
-                                f'Route conflict: queued for {req_prov}, but Mac worker is configured for {name}. '
-                                f'Approve provider switch or change worker route.'
-                            )
+                        conflict_msg=check_workflow_route_conflict(
+                            k,local_cfg,ctrl_meta.get('ctrl'),
+                            requested_provider=req_prov,
+                            target_provider=row['provider'],
+                            route_approved=row.get('route_approved',0),
+                        )
+                        if conflict_msg:
                             db.execute("UPDATE jobs SET state='Paused',detail=%s WHERE id=%s AND state='Queued'",(conflict_msg,i))
                             _sync_command_state(db,row.get('command_id'))
                             skip_job=True
@@ -1021,7 +1158,7 @@ def step(db,gen=None,worker_id=None,now=None):
         )
     return db.execute('SELECT count(*) AS n FROM calls WHERE day=%s',(day,)).fetchone()['n']
 
-def _smoke_hold_reason(eff,ctrl_meta,used_count,dest_prov,paused_provs,gen):
+def _smoke_hold_reason(eff,ctrl_meta,local_cfg,used_count,dest_prov,paused_provs,gen):
     if not ctrl_meta['ok']:
         return ctrl_meta['hold_reason']
     if eff.get('paused'):
@@ -1030,6 +1167,9 @@ def _smoke_hold_reason(eff,ctrl_meta,used_count,dest_prov,paused_provs,gen):
         return 'Dispatch held: Operating mode is local_only (0 live AI calls).'
     if 'study' not in eff.get('enable',()):
         return 'Dispatch held: Study module is disabled.'
+    conflict_msg=check_workflow_route_conflict('study',local_cfg,ctrl_meta.get('ctrl'))
+    if conflict_msg:
+        return conflict_msg
     if used_count>=eff['daily_limit']:
         return f"Dispatch held: Daily launch cap reached ({used_count} / {eff['daily_limit']})."
     if dest_prov in paused_provs:
@@ -1060,7 +1200,7 @@ def run_smoke_test(db,execute=False,confirmed=False,gen=None,now=None):
     }
 
     if not execute:
-        reason=_smoke_hold_reason(eff,ctrl_meta,used_before,dest_prov,paused_provs,gen)
+        reason=_smoke_hold_reason(eff,ctrl_meta,local_cfg,used_before,dest_prov,paused_provs,gen)
         detail=('Dry-run check — '+reason) if reason else f'Dry-run ready: 1 isolated Study job would dispatch to {dest_prov} (0 jobs queued, 0 launches).'
         return dict(
             job_id=None,state='DryRun',cached=False,provider=dest_prov,mode=eff['mode'],
@@ -1107,7 +1247,7 @@ def run_smoke_test(db,execute=False,confirmed=False,gen=None,now=None):
                         "SELECT executed_provider FROM jobs WHERE state IN ('Paused','UnknownOutcome') AND executed_provider IN ('agy','codex')"
                     )
                 }
-                reason=_smoke_hold_reason(eff,ctrl_meta,used_before,dest_prov,paused_provs,gen)
+                reason=_smoke_hold_reason(eff,ctrl_meta,local_cfg,used_before,dest_prov,paused_provs,gen)
                 if reason:
                     return dict(
                         job_id=None,state='Held',cached=False,provider=dest_prov,mode=eff['mode'],

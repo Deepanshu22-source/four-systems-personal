@@ -1913,6 +1913,242 @@ class AutomationTests(unittest.TestCase):
             today_after=app.render(self.db,'today',{})
             self.assertIn('Deferred',today_after)
 
+    def test_recheck1_web_vs_mac_provider_conflicts_both_directions_mixed_and_smoke(self):
+        import manage
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+
+        # Direction 1: Mac allows Codex for Study, Web selects Antigravity only -> hold before quota (0 calls)
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='custom',paused=False,enable=['study'],daily_limit=4,codex_confirmed=True,
+            route={'study':'codex','build':'codex','create':'codex','review':'codex'},
+        )))
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='antigravity_only',paused='0',
+                    daily_limit='4',daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study'],
+                ))
+                jid1=engine.queue(self.db,'study',(SOURCE/'examples/study.txt').read_text())
+
+        calls=[]
+        engine.step(self.db,lambda prov,_:(calls.append(prov),contracts.example('study'))[1],now='2026-12-26T10:00:00+05:30')
+        self.assertEqual(calls,[])
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+        held1=self.db.execute('SELECT state,requested_provider,executed_provider,detail FROM jobs WHERE id=%s',(jid1,)).fetchone()
+        self.assertEqual(held1['state'],'Paused')
+        self.assertEqual(held1['requested_provider'],'agy')
+        self.assertEqual(held1['executed_provider'],'')
+        self.assertIn('Study is on hold. The Mac allows Codex and the web requests Antigravity.',held1['detail'])
+
+        # Smoke test uses identical route conflict check and stays held before quota
+        s_res,_=manage.run_smoke_test_command(self.db,execute=True,confirmed=True,gen=lambda *_:self.fail(),now='2026-12-26T10:01:00+05:30')
+        self.assertEqual(s_res['state'],'Held')
+        self.assertEqual(s_res['launch_delta'],0)
+        self.assertIn('Study is on hold. The Mac allows Codex and the web requests Antigravity.',s_res['detail'])
+
+        # Resolving by updating web preference + retry (still blocked if paused or cap 0, then runs once on codex and preserves requested_provider='agy')
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='custom',paused='1',daily_limit='0',
+                    daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study'],route_study='codex',
+                ))
+                app.save(self.db,dict(action='retry',id=str(jid1)))
+        engine.step(self.db,lambda *_:self.fail('Pause/0 cap must block resolved route'),now='2026-12-26T10:05:00+05:30')
+        self.assertEqual(self.one('SELECT count(*) FROM calls'),0)
+
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='custom',paused='0',daily_limit='4',
+                    daily_budget_minutes='90',quiet_hours='23:00-06:30',enable_kinds=['study'],route_study='codex',
+                ))
+        engine.step(self.db,lambda prov,_:(calls.append(prov),contracts.example('study'))[1],now='2026-12-26T10:10:00+05:30')
+        self.assertEqual(calls,['codex'])
+        done1=self.db.execute('SELECT state,requested_provider,executed_provider FROM jobs WHERE id=%s',(jid1,)).fetchone()
+        self.assertEqual(done1,{'state':'Draft','requested_provider':'agy','executed_provider':'codex'})
+
+        # Direction 2 + Mixed setup: Mac allows Study->agy & Build->codex; Web requests Study->codex & Build->codex
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='custom',paused=False,enable=['study','build'],daily_limit=4,codex_confirmed=True,
+            route={'study':'agy','build':'codex','create':'agy','review':'codex'},
+        )))
+        with patch.dict(os.environ,{'FOUR_SYSTEMS_CLOUD':'1'},clear=False):
+            with self.db.transaction():
+                app.save(self.db,dict(
+                    action='save_mode_controls',mode='custom',paused='0',daily_limit='4',
+                    daily_budget_minutes='90',quiet_hours='23:00-06:30',
+                    enable_kinds=['study','build'],route_study='codex',route_build='codex',
+                ))
+                j_study_hold=engine.put(self.db,'study','Dir2 Study',(SOURCE/'examples/study.txt').read_text(),key='dir2-study',requested_provider='codex')
+                j_build_run=engine.put(self.db,'build','Mixed Build',(SOURCE/'examples/build.txt').read_text(),key='mixed-build',requested_provider='codex')
+
+        mixed_provs=[]
+        engine.step(self.db,lambda p,pr:(mixed_provs.append(p),contracts.example('build' if 'tasks' in pr else 'study'))[1],now='2026-12-26T10:15:00+05:30')
+        self.assertEqual(mixed_provs,['codex'])
+        held2=self.db.execute('SELECT state,requested_provider,detail FROM jobs WHERE id=%s',(j_study_hold,)).fetchone()
+        self.assertEqual(held2['state'],'Paused')
+        self.assertEqual(held2['requested_provider'],'codex')
+        self.assertIn('Study is on hold. The Mac allows Antigravity and the web requests Codex.',held2['detail'])
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(j_build_run,)).fetchone()['state'],'Draft')
+
+    def test_recheck2_invalid_inbox_files_savepoint_isolation_and_db_outage_separation(self):
+        import psycopg
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=False,enable=['study','build'],daily_limit=4,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        with self.db.transaction():
+            valid_study=engine.queue(self.db,'study',(SOURCE/'examples/study.txt').read_text())
+
+        big=self.path/'inbox/build/big.diff'
+        big.write_text('+' + ('a'*27199),encoding='utf-8')
+        empty=self.path/'inbox/build/empty.txt'
+        empty.write_text('',encoding='utf-8')
+        spaces=self.path/'inbox/build/spaces.txt'
+        spaces.write_text('   \n\t ',encoding='utf-8')
+        over1=self.path/'inbox/build/over24001.diff'
+        over1.write_text('b'*24001,encoding='utf-8')
+        exact=self.path/'inbox/build/exact24000.diff'
+        exact.write_text('c'*24000,encoding='utf-8')
+        for f in (big,empty,spaces,over1,exact):
+            os.utime(f,(1,1))
+
+        ran=[]
+        engine.step(self.db,lambda p,pr:(ran.append('build' if 'tasks' in pr else 'study'),contracts.example('build' if 'tasks' in pr else 'study'))[1],now='2026-12-26T12:00:00+05:30')
+        self.assertEqual(ran.count('study'),1)
+        self.assertEqual(self.db.execute('SELECT state FROM jobs WHERE id=%s',(valid_study,)).fetchone()['state'],'Draft')
+        # Zero partial sources from the 4 rejected files; only exact24000.diff saved 1 source and 1 build job
+        self.assertEqual(self.one('SELECT count(*) FROM sources'),1)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='build'"),1)
+        self.assertEqual(len(big.read_text(encoding='utf-8')),27200)
+
+        errs=(self.path/'outbox/inbox-errors.txt').read_text(encoding='utf-8')
+        for fname in ('big.diff','over24001.diff','empty.txt','spaces.txt'):
+            self.assertIn(fname,errs)
+
+        # Correcting big.diff queues it once on the next scan without truncating
+        for f in (empty,spaces,over1):
+            f.unlink()
+        fixed_diff='--- a/f.py\n+++ b/f.py\n@@ -1 +1 @@\n-1\n+2\n'
+        big.write_text(fixed_diff,encoding='utf-8')
+        os.utime(big,(2,2))
+        with self.db.transaction():
+            engine.scan(self.db)
+            engine.scan(self.db)
+        self.assertEqual(self.one("SELECT count(*) FROM jobs WHERE kind='build'"),2)
+
+        # Genuine database outages (OperationalError) must propagate separately, never swallowed as file errors
+        another=self.path/'inbox/build/outage_check.diff'
+        another.write_text('valid diff',encoding='utf-8')
+        os.utime(another,(3,3))
+        with patch.object(engine,'store_source',side_effect=psycopg.OperationalError('Simulated DB disconnect')):
+            with self.assertRaises(psycopg.OperationalError):
+                engine.scan(self.db)
+
+    def test_recheck3_consecutive_days_command_linking_double_confirm_and_cache_reuse(self):
+        import omnibox, study_timer
+        (self.path/'settings.json').write_text(json.dumps(dict(
+            mode='antigravity_only',paused=False,enable=['study','create'],daily_limit=6,
+            route={'study':'agy','build':'agy','create':'agy','review':'agy'},
+        )))
+        cmd_txt=(
+            'I finished DBMS Week 3 on SQL joins. Here are my notes. Record the lecture, prepare revision questions, '
+            'schedule practice tomorrow at 7 pm and draft a 30-second Hinglish reel on LEFT JOIN. I have 45 minutes tomorrow.'
+        )
+        notes_txt=(
+            'An INNER JOIN returns only rows with matching keys in both tables. '
+            'A LEFT JOIN keeps every row from the left table and fills unmatched right columns with NULL. '
+            'Filtering a right-table column in WHERE drops NULL rows and turns LEFT JOIN into INNER JOIN.'
+        )
+        study_draft=dict(
+            title='DBMS Week 3 · SQL Joins',
+            summary='LEFT JOIN keeps unmatched left rows as NULL.',
+            cards=[
+                dict(question='Q1?',answer='A1',quote='An INNER JOIN returns only rows with matching keys'),
+                dict(question='Q2?',answer='A2',quote='fills unmatched right columns with NULL'),
+                dict(question='Q3?',answer='A3',quote='drops NULL rows and turns LEFT JOIN into INNER JOIN'),
+            ],
+        )
+
+        # Day 1: Preview + double Confirm
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-25T14:00:00+05:30')):
+            with self.db.transaction():
+                p1=omnibox.submit_command(self.db,cmd_txt,supplied_notes=notes_txt,preview_only=True)
+                omnibox.confirm_preview_command(self.db,p1['command_id'],p1['plan']['preview_revision'])
+                omnibox.confirm_preview_command(self.db,p1['command_id'],p1['plan']['preview_revision'])
+        c1=p1['command_id']
+
+        # Day 2: Preview + double Confirm
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T14:00:00+05:30')):
+            with self.db.transaction():
+                p2=omnibox.submit_command(self.db,cmd_txt,supplied_notes=notes_txt,preview_only=True)
+                omnibox.confirm_preview_command(self.db,p2['command_id'],p2['plan']['preview_revision'])
+                omnibox.confirm_preview_command(self.db,p2['command_id'],p2['plan']['preview_revision'])
+        c2=p2['command_id']
+        self.assertEqual([r['kind'] for r in self.db.execute('SELECT kind FROM jobs WHERE command_id=%s ORDER BY id',(c1,)).fetchall()],['study','create'])
+        self.assertEqual([r['kind'] for r in self.db.execute('SELECT kind FROM jobs WHERE command_id=%s ORDER BY id',(c2,)).fetchall()],['study','create'])
+
+        launches=[]
+        engine.step(self.db,lambda p,pr:(launches.append(p),contracts.example('create') if 'scenes' in pr else study_draft)[1],now='2026-12-26T14:10:00+05:30')
+        self.assertEqual(len(launches),2)
+
+        # Accept Day 1 drafts -> Day 1 Completed, then repeat on Day 3 -> 0 new model calls and both jobs linked under Day 3!
+        for r in self.db.execute('SELECT id FROM jobs WHERE command_id=%s ORDER BY id',(c1,)).fetchall():
+            with self.db.transaction():
+                engine.decide(self.db,r['id'],'accept')
+        self.assertEqual(self.db.execute('SELECT state FROM commands WHERE id=%s',(c1,)).fetchone()['state'],'Completed')
+
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-27T14:00:00+05:30')):
+            with self.db.transaction():
+                p3=omnibox.submit_command(self.db,cmd_txt,supplied_notes=notes_txt,preview_only=True)
+                omnibox.confirm_preview_command(self.db,p3['command_id'],p3['plan']['preview_revision'])
+                omnibox.confirm_preview_command(self.db,p3['command_id'],p3['plan']['preview_revision'])
+        c3=p3['command_id']
+        self.assertEqual([r['kind'] for r in self.db.execute('SELECT kind FROM jobs WHERE command_id=%s ORDER BY id',(c3,)).fetchall()],['study','create'])
+        engine.step(self.db,lambda *_:self.fail('Day 3 cache reuse must spend 0 calls'),now='2026-12-27T14:10:00+05:30')
+        self.assertEqual(len(launches),2)
+
+    def test_recheck4_time_budget_only_combined_units_and_unclear_budget_resolution(self):
+        import omnibox, study_timer
+        (self.path/'style.css').write_text((SOURCE/'style.css').read_text())
+        notes='LEFT JOIN preserves all left rows even without any right match.'
+
+        with patch.object(study_timer,'now_ist',return_value=study_timer.parse_ts('2026-12-26T10:00:00+05:30')):
+            with self.db.transaction():
+                r15=omnibox.submit_command(
+                    self.db,
+                    'I finished DBMS Week 3 on SQL joins. Here are my notes. Prepare revision questions, '
+                    'schedule practice tomorrow at 6 pm and draft a 30-second Hinglish reel on LEFT JOIN. I have only 15 minutes tomorrow.',
+                    supplied_notes=notes,
+                )
+                r90=omnibox.submit_command(
+                    self.db,
+                    'I finished PDSA Week 2 on Merge Sort. Here are my notes. Prepare revision questions, '
+                    'schedule practice tomorrow at 8 pm and draft a 30-second Hinglish reel on Merge Sort. I have 1 hour 30 minutes tomorrow.',
+                    supplied_notes='Merge sort runs in O(n log n) worst-case time.',
+                )
+                r_unclear=omnibox.submit_command(
+                    self.db,
+                    'I finished BDM Week 1 on Balance Sheets. Here are my notes. Prepare revision questions, '
+                    'schedule practice tomorrow at 10 pm and draft a 30-second Hinglish reel. I have only a little time tomorrow.',
+                    supplied_notes='Assets equal liabilities plus equity.',
+                )
+
+            self.assertEqual(self.db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s',(r15['command_id'],)).fetchone()['m'],15)
+            self.assertEqual(self.db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s',(r90['command_id'],)).fetchone()['m'],90)
+            self.assertEqual(r_unclear['state'],'NeedsInput')
+            self.assertEqual(self.one('SELECT count(*) FROM schedule_slots WHERE command_id=%s' % r_unclear['command_id']),0)
+
+            today_html=app.render(self.db,'today',{})
+            self.assertIn('Confirm budget &amp; book slots',today_html)
+
+            # Owner supplies exact 20-minute budget -> books 20m (<=20m) and transitions to Active
+            with self.db.transaction():
+                app.save(self.db,dict(action='command_supply_budget',id=str(r_unclear['command_id']),budget_minutes='20'))
+            self.assertEqual(self.db.execute('SELECT state FROM commands WHERE id=%s',(r_unclear['command_id'],)).fetchone()['state'],'Active')
+            self.assertEqual(self.db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s',(r_unclear['command_id'],)).fetchone()['m'],20)
+
     def test_z_two_concurrent_workers_leases_cache_and_unknown_outcome_recovery(self):
         import threading, database
         # Runs last on the disposable cluster using two independent restricted connections to test real FOR UPDATE SKIP LOCKED!

@@ -77,17 +77,106 @@ def _extract_topic(cmd, course, week, last_topic=''):
     return prefix or last_topic or 'Study session'
 
 
+def _parse_time_budget(cmd):
+    """Parse available study time (recognizing 'only', 'just', combined hours+minutes, keeping reel duration separate, and flagging unclear wording)."""
+    raw = str(cmd or '')
+    # Strip reel/video durations (e.g. '30-second Hinglish reel', '1-minute reel') and clock times ('at 7 pm', '7:30 pm', 'shaam 7 baje')
+    scrubbed = re.sub(
+        r'(?i)\b\d{1,3}\s*[- ]?\s*(?:seconds?|secs?|sec)\b(?:\s+(?:roman\s+)?(?:hinglish\s+|english\s+)?(?:reel|short|video|storyboard|explainer))?',
+        ' ',
+        raw,
+    )
+    scrubbed = re.sub(
+        r'(?i)\b\d{1,2}\s*[- ]?\s*(?:minutes?|mins?|min)\s+(?:roman\s+)?(?:hinglish\s+|english\s+)?(?:reel|short|video|storyboard|explainer)\b',
+        ' ',
+        scrubbed,
+    )
+    scrubbed = re.sub(r'(?i)\b(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm|baje)\b', ' ', scrubbed)
+    scrubbed = re.sub(r'(?i)\bat\s+(?:[01]?\d|2[0-3]):[0-5]\d\b', ' ', scrubbed)
+
+    # 1. Ambiguous range or 'or' between two durations ('15 or 30 minutes', '15-20 minutes', '20 to 30 mins')
+    if re.search(
+        r'(?i)(?:\bi\s+(?:only\s+|just\s+)?have\b|\bbudget\b|\b(?:only|just|maybe|around|about)\b)\s*'
+        r'(?:only\s+|just\s+|maybe\s+|around\s+|about\s+)?\d{1,3}\s*(?:minutes?|mins?|min|hours?|hrs?|hr)?\s*'
+        r'(?:or|to|-|–)\s*\d{1,3}\s*(?:minutes?|mins?|min|hours?|hrs?|hr)\b',
+        scrubbed,
+    ):
+        return None, True, 'Time budget range is ambiguous — specify one exact duration in minutes (e.g. 15 minutes or 45 minutes) before booking slots.'
+
+    ctx = r'(?:\bi\s+(?:only\s+|just\s+)?have\b|\bbudget\b(?:\s*(?:is|:))?|\b(?:only|just|sirf|bas)\b)'
+    mod = r'(?:\s+(?:only|just|at\s+most|up\s+to|max|maximum|sirf|bas))?'
+
+    found_totals = []
+    remaining = scrubbed
+
+    # 2. Verbal phrases ('an hour and a half', 'an hour and 30 minutes', 'half an hour', 'an hour')
+    for pat, compute in (
+        (rf'(?i)(?:{ctx}{mod})\s*(?:an|one)\s+hour\s+and\s+a\s+half\b', lambda _: 90),
+        (rf'(?i)(?:{ctx}{mod})\s*(?:an|one)\s+hour(?:\s+and)?\s+(\d{{1,3}})\s*(?:minutes?|mins?|min)\b', lambda m: 60 + int(m.group(1))),
+        (rf'(?i)(?:{ctx}{mod})\s*half\s+(?:an\s+)?hour\b', lambda _: 30),
+        (rf'(?i)(?:{ctx}{mod})\s*(?:an|one)\s+hour\b', lambda _: 60),
+    ):
+        m_v = re.search(pat, remaining)
+        if m_v:
+            found_totals.append(compute(m_v))
+            remaining = remaining[:m_v.start()] + ' ' + remaining[m_v.end():]
+            break
+
+    # 3. Combined hours + optional minutes ('I have 1 hour 30 minutes', 'I have only 1 hr and 15 mins', 'only 1.5 hours')
+    hm_patterns = (
+        rf'(?i)(?:{ctx}{mod})\s*(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr|h)\b(?:\s*(?:and|,|\+)?\s*(\d{{1,3}})\s*(?:minutes?|mins?|min|m)\b)?',
+        r'(?i)\b(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|hr)\b(?:\s*(?:and|,|\+)?\s*(\d{1,3})\s*(?:minutes?|mins?|min)\b)?\s+(?:available|free|total|max|only)\b',
+    )
+    for pat in hm_patterns:
+        for m_hm in list(re.finditer(pat, remaining)):
+            hrs = float(m_hm.group(1))
+            extra_m = int(m_hm.group(2) or 0)
+            found_totals.append(int(round(hrs * 60)) + extra_m)
+        remaining = re.sub(pat, ' ', remaining)
+
+    # 4. Minutes-only ('I have 15 minutes', 'I have only 15 minutes', 'I only have 20 mins', 'only 15 minutes', '15 minutes available')
+    min_patterns = (
+        rf'(?i)(?:{ctx}{mod})\s*(\d{{1,3}})\s*(?:minutes?|mins?|min|m)\b',
+        r'(?i)\b(\d{1,3})\s*(?:minutes?|mins?|min)\s+(?:only|available|free|budget|left|total|max)\b',
+    )
+    for pat in min_patterns:
+        for m_mn in list(re.finditer(pat, remaining)):
+            found_totals.append(int(m_mn.group(1)))
+        remaining = re.sub(pat, ' ', remaining)
+
+    distinct_totals = sorted(set(found_totals))
+    if len(distinct_totals) > 1:
+        return None, True, 'Multiple conflicting time budgets were stated — confirm one exact budget in minutes before booking slots.'
+    if len(distinct_totals) == 1:
+        val = distinct_totals[0]
+        if val < 5 or val > 480:
+            return None, True, f'Stated time budget ({val} minutes) is outside the 5–480 minute scheduling range — confirm your available minutes before booking.'
+        return val, False, ''
+
+    # 5. Vague / non-numeric time-limit wording ('I have only a little time', 'short on time', 'not much time', 'a few minutes')
+    if re.search(
+        r"(?i)(?:\bi\s+(?:only\s+|just\s+|don'?t\s+|do\s+not\s+|barely\s+|hardly\s+)?have\s+"
+        r"(?:only\s+|just\s+)?(?:much|a\s+little|little|limited|some|a\s+bit(?:\s+of)?|a\s+few|few|a\s+couple(?:\s+of)?|couple(?:\s+of)?|short|not\s+much|very\s+little)\s+"
+        r"(?:time|minutes?|mins?|hours?)\b"
+        r"|\b(?:short\s+on\s+time|limited\s+time|not\s+much\s+time|very\s+little\s+time|tight\s+schedule|kam\s+time|a\s+few\s+minutes|couple\s+of\s+minutes)\b"
+        r"|\bbudget\s+is\s+(?:tight|small|low|limited|unclear|short)\b)",
+        scrubbed,
+    ):
+        return None, True, 'Your available study time wording is unclear — confirm your exact time budget in minutes (e.g. 15 or 45) before booking slots.'
+
+    return None, False, ''
+
+
 def _extract_budget_minutes(cmd):
-    m = re.search(r'(?i)\bi\s+have\s+(\d{1,3})\s*(minutes?|mins?|min|hours?|hrs?|hr)\b', cmd)
-    if not m:
-        m = re.search(r'(?i)\bbudget\s*(?:is|:)?\s*(\d{1,3})\s*(minutes?|mins?|min|hours?|hrs?|hr)\b', cmd)
-    if not m:
-        return None
-    val = int(m.group(1))
-    unit = m.group(2).lower()
-    if unit.startswith('h'):
-        val *= 60
-    return max(5, min(val, 480))
+    mins, _, _ = _parse_time_budget(cmd)
+    return mins
+
+
+def _assert_slots_fit_budget(slots, budget_minutes):
+    if budget_minutes is not None:
+        total = sum(int(s['duration_minutes']) for s in (slots or ()))
+        if total > int(budget_minutes):
+            raise ValueError(f'Planned {total} minutes exceeds available {budget_minutes} minutes.')
 
 
 def _resolve_datetime_ist(cmd, ref_now):
@@ -250,9 +339,10 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
             reel_focus = re.sub(r'(?i)\s+i\s+have\s+\d+.*$', '', m_reel.group(1)).strip()
 
     scheduled_dt, time_was_defaulted = _resolve_datetime_ist(cmd_text, ref_now)
-    budget_minutes = _extract_budget_minutes(cmd_text)
+    budget_minutes, budget_unclear, budget_prompt = _parse_time_budget(cmd_text)
 
     # Allocate time cleanly without ever silently overbooking:
+    # - Unclear budget wording holds slot booking and asks the owner before booking!
     # - >= 25 min combined budget fits both minimums (15m Study + 10m Reel; 45m keeps exact 30m + 15m split).
     # - < 25 min combined budget books a single slot <= budget_minutes, visibly defers the other task, and offers a choice.
     min_study_mins = 15
@@ -261,7 +351,7 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
     planned_slots = []
     deferred_tasks = []
     budget_choice_available = False
-    if scheduled_dt is not None:
+    if scheduled_dt is not None and not budget_unclear:
         if wants_study and wants_create:
             total_b = budget_minutes or 45
             label_prefix = ' '.join(x for x in (course, week) if x)
@@ -314,9 +404,8 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
                 duration_minutes=mins,
             ))
 
+    _assert_slots_fit_budget(planned_slots, budget_minutes)
     total_slot_mins = sum(s['duration_minutes'] for s in planned_slots)
-    if budget_minutes is not None and total_slot_mins > budget_minutes:
-        raise ValueError(f'Planned {total_slot_mins} minutes exceeds available {budget_minutes} minutes.')
     conflict_row, alt_dt = (None, None)
     if planned_slots:
         conflict_row, alt_dt = find_slot_conflict(planned_slots[0]['starts_at'], total_slot_mins, existing_slots)
@@ -325,6 +414,8 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
     missing_notes = bool((wants_study or mentions_notes) and not notes and not reusable_source_id)
 
     operations = []
+    if budget_unclear:
+        operations.append('Ask for exact available time budget in minutes before booking schedule slots')
     if notes or reusable_source_id:
         operations.append('Remember lecture/source once in private library')
     elif missing_notes:
@@ -364,6 +455,9 @@ def parse_command(raw_text, supplied_notes='', now=None, last_context=None, exis
         duration_sec=dur_sec,
         language=lang,
         budget_minutes=budget_minutes,
+        budget_unclear=budget_unclear,
+        budget_prompt=budget_prompt,
+        requested_start_at=scheduled_dt.isoformat(timespec='seconds') if scheduled_dt is not None else '',
         planned_slots=planned_slots,
         deferred_tasks=deferred_tasks,
         budget_choice_available=budget_choice_available,
@@ -473,6 +567,7 @@ def submit_command(
         plan['conflict_resolved_to'] = rebuilt[0]['starts_ist']
         plan['conflict'] = None
 
+    _assert_slots_fit_budget(slots_to_book, plan.get('budget_minutes'))
     plan_for_db = {k: v for k, v in plan.items() if k != 'notes'}
     plan_for_db['has_notes'] = bool(plan['notes'] or plan['reusable_source_id'])
     plan_for_db['source_kind'] = source_kind
@@ -536,12 +631,14 @@ def submit_command(
         s_row = db.execute('SELECT content FROM sources WHERE id=%s', (source_id,)).fetchone()
         source_content = s_row['content'] if s_row else ''
 
-    state = 'NeedsInput' if plan['missing_notes'] else 'Active'
-    summary_msg = (
-        'Reserved independent schedule steps; paste or attach your lecture notes once to start Study/Reel drafts.'
-        if plan['missing_notes']
-        else 'Plan active — source linked across requested modules.'
-    )
+    needs_budget = bool(plan.get('budget_unclear'))
+    state = 'NeedsInput' if (plan['missing_notes'] or needs_budget) else 'Active'
+    if needs_budget:
+        summary_msg = plan.get('budget_prompt') or 'Clarify your available time budget in minutes before booking schedule slots.'
+    elif plan['missing_notes']:
+        summary_msg = 'Reserved independent schedule steps; paste or attach your lecture notes once to start Study/Reel drafts.'
+    else:
+        summary_msg = 'Plan active — source linked across requested modules.'
 
     if existing_cmd:
         cid = existing_cmd['id']
@@ -556,8 +653,9 @@ def submit_command(
             (idem, clean_raw, Jsonb(plan_for_db), source_id, plan['topic'], state, summary_msg, now_iso, now_iso),
         ).fetchone()['id']
 
-    # 2. Reserve non-conflicting practice/review slots immediately (even if Mac worker is asleep or notes are still pending!)
-    if slots_to_book and not plan['conflict']:
+    # 2. Reserve non-conflicting practice/review slots immediately (only when budget is clear and fits!)
+    if slots_to_book and not plan['conflict'] and not needs_budget:
+        _assert_slots_fit_budget(slots_to_book, plan.get('budget_minutes'))
         existing_cmd_slots = db.execute('SELECT count(*) AS n FROM schedule_slots WHERE command_id=%s', (cid,)).fetchone()['n']
         if not existing_cmd_slots:
             for sl in slots_to_book:
@@ -566,9 +664,12 @@ def submit_command(
                     "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
                     (cid, source_id, sl['slot_kind'], sl['title'], sl['starts_at'], sl['duration_minutes'], clean_raw[:200], now_iso),
                 )
+        saved_mins = db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s', (cid,)).fetchone()['m']
+        if plan.get('budget_minutes') is not None and saved_mins > int(plan['budget_minutes']):
+            raise ValueError(f'Saved slots ({saved_mins} min) exceed available budget ({plan["budget_minutes"]} min).')
 
     # 3. Queue requested AI jobs (never queueing an unrelated Build job!)
-    if not plan['missing_notes']:
+    if not plan['missing_notes'] and not needs_budget:
         _queue_jobs_for_plan(db, cid, source_id, source_content, plan)
     return dict(command_id=cid, deduplicated=False, plan=plan_for_db, state=state)
 
@@ -623,6 +724,7 @@ def _queue_jobs_for_plan(db, cid, source_id, source_content, plan):
             command_id=cid,
             source_id=source_id,
         )
+    engine._sync_command_state(db, cid)
 
 
 def confirm_preview_command(db, command_id, revision, use_suggested_slot=False, task_choice='', now=None):
@@ -724,21 +826,24 @@ def confirm_preview_command(db, command_id, revision, use_suggested_slot=False, 
         source_content = s_row['content'] if s_row else ''
 
     missing_notes = bool(plan.get('missing_notes') and not source_content and not source_id)
+    needs_budget = bool(plan.get('budget_unclear'))
     plan['missing_notes'] = missing_notes
     plan['has_notes'] = bool(source_content or source_id)
 
-    state = 'NeedsInput' if missing_notes else 'Active'
-    summary_msg = (
-        'Reserved independent schedule steps; paste or attach your lecture notes once to start Study/Reel drafts.'
-        if missing_notes
-        else 'Plan active — source linked across requested modules.'
-    )
+    state = 'NeedsInput' if (missing_notes or needs_budget) else 'Active'
+    if needs_budget:
+        summary_msg = plan.get('budget_prompt') or 'Clarify your available time budget in minutes before booking schedule slots.'
+    elif missing_notes:
+        summary_msg = 'Reserved independent schedule steps; paste or attach your lecture notes once to start Study/Reel drafts.'
+    else:
+        summary_msg = 'Plan active — source linked across requested modules.'
     db.execute(
         'UPDATE commands SET parsed_plan=%s,source_id=%s,state=%s,summary=%s,updated_at=%s WHERE id=%s',
         (Jsonb(plan), source_id, state, summary_msg, now_iso, cid),
     )
 
-    if slots_to_book and not plan.get('conflict'):
+    if slots_to_book and not plan.get('conflict') and not needs_budget:
+        _assert_slots_fit_budget(slots_to_book, plan.get('budget_minutes'))
         existing_cmd_slots = db.execute('SELECT count(*) AS n FROM schedule_slots WHERE command_id=%s', (cid,)).fetchone()['n']
         if not existing_cmd_slots:
             for sl in slots_to_book:
@@ -747,8 +852,11 @@ def confirm_preview_command(db, command_id, revision, use_suggested_slot=False, 
                     "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
                     (cid, source_id, sl['slot_kind'], sl['title'], sl['starts_at'], sl['duration_minutes'], cmd['raw_input'][:200], now_iso),
                 )
+        saved_mins = db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s', (cid,)).fetchone()['m']
+        if plan.get('budget_minutes') is not None and saved_mins > int(plan['budget_minutes']):
+            raise ValueError(f'Saved slots ({saved_mins} min) exceed available budget ({plan["budget_minutes"]} min).')
 
-    if not missing_notes:
+    if not missing_notes and not needs_budget:
         _queue_jobs_for_plan(db, cid, source_id, source_content, plan)
     return dict(command_id=cid, deduplicated=False, plan=plan, state=state)
 
@@ -796,6 +904,65 @@ def switch_command_budget_choice(db, command_id, task_choice, now=None):
             "UPDATE schedule_slots SET slot_kind=%s,title=%s WHERE command_id=%s AND status='Planned'",
             (sl['slot_kind'], sl['title'], row['id']),
         )
+
+
+def supply_missing_budget(db, command_id, budget_minutes_raw, now=None):
+    """Resolve an unclear time budget on a NeedsInput command, check preview+saved fit, book slots, and queue jobs."""
+    row = db.execute('SELECT * FROM commands WHERE id=%s FOR UPDATE', (int(command_id),)).fetchone()
+    if not row or row['state'] != 'NeedsInput':
+        raise ValueError('Command is not waiting for budget clarification.')
+    if not str(budget_minutes_raw or '').strip().isdecimal():
+        raise ValueError('Enter an exact available time budget between 5 and 480 minutes.')
+    mins = int(str(budget_minutes_raw).strip())
+    if not (5 <= mins <= 480):
+        raise ValueError('Time budget must be between 5 and 480 minutes.')
+    ref_now = study_timer.parse_ts(now) if now is not None else study_timer.now_ist()
+    now_iso = ref_now.isoformat(timespec='seconds')
+    old_plan = dict(row.get('parsed_plan') or {})
+    existing_slots = [dict(r) for r in db.execute("SELECT * FROM schedule_slots WHERE status IN ('Planned','Started')").fetchall()]
+    src_content = ''
+    if row.get('source_id'):
+        srow = db.execute('SELECT content FROM sources WHERE id=%s', (row['source_id'],)).fetchone()
+        src_content = srow['content'] if srow else ''
+    synthesized_cmd = re.sub(r'(?i)\bi\s+have\b[^.;\n]*', '', old_plan.get('command_text') or row['raw_input']).strip()
+    synthesized_cmd = f'{synthesized_cmd}. I have {mins} minutes.'
+    rebuilt = parse_command(synthesized_cmd, supplied_notes=src_content, now=ref_now, existing_slots=existing_slots)
+    if old_plan.get('requested_start_at') and rebuilt['planned_slots']:
+        cursor = study_timer.parse_ts(old_plan['requested_start_at'])
+        fixed_slots = []
+        for sl in rebuilt['planned_slots']:
+            fixed_slots.append({**sl, 'starts_at': cursor.isoformat(timespec='seconds'), 'starts_ist': study_timer.format_ist(cursor)})
+            cursor = cursor + timedelta(minutes=int(sl['duration_minutes']))
+        rebuilt['planned_slots'] = fixed_slots
+        c_row, alt_dt = find_slot_conflict(fixed_slots[0]['starts_at'], sum(s['duration_minutes'] for s in fixed_slots), existing_slots)
+        rebuilt['conflict'] = dict(
+            id=c_row['id'], title=c_row['title'], starts_ist=study_timer.format_ist(c_row['starts_at']),
+            duration_minutes=c_row['duration_minutes'],
+            suggested_starts_at=alt_dt.isoformat(timespec='seconds') if alt_dt else '',
+            suggested_starts_ist=study_timer.format_ist(alt_dt) if alt_dt else '',
+        ) if c_row else None
+    _assert_slots_fit_budget(rebuilt['planned_slots'], mins)
+    plan_for_db = {k: v for k, v in rebuilt.items() if k != 'notes'}
+    plan_for_db['has_notes'] = bool(src_content)
+    still_missing_notes = bool(rebuilt['missing_notes'] and not src_content)
+    plan_for_db['missing_notes'] = still_missing_notes
+    new_state = 'NeedsInput' if still_missing_notes else 'Active'
+    db.execute(
+        'UPDATE commands SET parsed_plan=%s,state=%s,summary=%s,updated_at=%s WHERE id=%s',
+        (Jsonb(plan_for_db), new_state, 'Time budget confirmed — schedule updated.', now_iso, row['id']),
+    )
+    if rebuilt['planned_slots'] and not rebuilt['conflict']:
+        for sl in rebuilt['planned_slots']:
+            db.execute(
+                'INSERT INTO schedule_slots(command_id,source_id,slot_kind,title,starts_at,duration_minutes,status,notes,created_at) '
+                "VALUES(%s,%s,%s,%s,%s,%s,'Planned',%s,%s)",
+                (row['id'], row.get('source_id'), sl['slot_kind'], sl['title'], sl['starts_at'], sl['duration_minutes'], row['raw_input'][:200], now_iso),
+            )
+        saved_mins = db.execute('SELECT coalesce(sum(duration_minutes),0) AS m FROM schedule_slots WHERE command_id=%s', (row['id'],)).fetchone()['m']
+        if saved_mins > mins:
+            raise ValueError(f'Saved slots ({saved_mins} min) exceed available budget ({mins} min).')
+    if not still_missing_notes:
+        _queue_jobs_for_plan(db, row['id'], row.get('source_id'), src_content, plan_for_db)
 
 
 def supply_missing_notes(db, command_id, notes_text, source_kind='notes', now=None):

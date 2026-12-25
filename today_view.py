@@ -166,11 +166,27 @@ def render_today(db, form, field, h, args=None, form_data=None):
         )
     for pj in attention_jobs[:4]:
         attention_items += 1
+        conflict_actions = ''
+        if pj['state'] == 'Paused' and 'Route conflict' in (pj.get('detail') or ''):
+            mac_p = engine._mac_allowed_provider(db, pj['kind'])
+            conflict_actions = (
+                f'{form("approve_route", pj["id"])}<button>Use Mac provider ({h(mac_p)})</button></form>'
+                f'<a class="btn alt" href="/rules">Change preference</a>'
+                f'{form("cancel", pj["id"])}<button class="alt">Cancel</button></form>'
+            )
         q3 += (
             f'<article><span class="tag warn">{h(pj["state"])}</span> <b>Job #{pj["id"]} · {h(pj["kind"].title())}</b>'
             f'<p><small>{h(pj["detail"] or "Held for your review.")}</small></p>'
-            f'<a class="btn alt" href="/jobs?open={pj["id"]}#job-{pj["id"]}">Resolve in Jobs</a></article>'
+            f'<div class="row">{conflict_actions}<a class="btn alt" href="/jobs?open={pj["id"]}#job-{pj["id"]}">Resolve in Jobs</a></div></article>'
         )
+    if not database.is_cloud():
+        inbox_err = engine.BASE / 'outbox' / 'inbox-errors.txt'
+        if inbox_err.exists() and inbox_err.read_text(encoding='utf-8').strip():
+            attention_items += 1
+            q3 += (
+                f'<article><span class="tag warn">Inbox file rejected</span> <b>Invalid file in inbox/</b>'
+                f'<pre><small>{h(inbox_err.read_text(encoding="utf-8"))}</small></pre></article>'
+            )
     for mr in metrics_due_reels:
         attention_items += 1
         q3 += (
@@ -310,13 +326,21 @@ def render_today(db, form, field, h, args=None, form_data=None):
             timeline += f'<p><small><b>1. Source #{src_row["id"]}:</b> {h(s_badge)} (stored once · {card_cnt} approved card(s) linked)</small></p>'
 
         if cmd['state'] == 'NeedsInput':
-            timeline += (
-                f'<div class="notice"><b>Attach missing notes once to resume Study/Reel generation</b>'
-                + form('command_supply_notes', cid).replace('<form method="post" action="/save">', '<form method="post" action="/save" enctype="multipart/form-data">')
-                + field('notes_text', 'Paste lecture notes', lines=3)
-                + '<label>Or upload notes (.txt, .md, .pdf)<input type="file" name="source_file" accept=".txt,.md,.pdf"></label>'
-                + '<button>Save notes &amp; queue drafts</button></form></div>'
-            )
+            if plan.get('budget_unclear'):
+                timeline += (
+                    f'<div class="notice"><b>{h(plan.get("budget_prompt") or "Confirm available time budget before booking slots")}</b>'
+                    + form('command_supply_budget', cid)
+                    + field('budget_minutes', 'Exact available time budget (minutes, 5–480)', hint='15')
+                    + '<button>Confirm budget &amp; book slots</button></form></div>'
+                )
+            if plan.get('missing_notes') or not plan.get('budget_unclear'):
+                timeline += (
+                    f'<div class="notice"><b>Attach missing notes once to resume Study/Reel generation</b>'
+                    + form('command_supply_notes', cid).replace('<form method="post" action="/save">', '<form method="post" action="/save" enctype="multipart/form-data">')
+                    + field('notes_text', 'Paste lecture notes', lines=3)
+                    + '<label>Or upload notes (.txt, .md, .pdf)<input type="file" name="source_file" accept=".txt,.md,.pdf"></label>'
+                    + '<button>Save notes &amp; queue drafts</button></form></div>'
+                )
 
         if c_slots:
             slot_bits = '; '.join(f"{s['title']} ({s['duration_minutes']}m at {study_timer.format_ist(s['starts_at'])})" for s in c_slots)
