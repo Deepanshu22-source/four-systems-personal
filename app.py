@@ -12,7 +12,7 @@ import secrets
 import database, psycopg
 from psycopg.types.json import Jsonb
 import webbrowser
-import ui, engine, git_inspect, analytics, study_timer, practice_paper, calendar_ics, omnibox, rules_engine, today_view
+import ui, engine, git_inspect, analytics, study_timer, practice_paper, calendar_ics, omnibox, pwa, rules_engine, today_view
 from workflows import (
     STAGES, QUIZ_OPTIONS, GOAL_STATUSES, IITM_COURSES,
     next_review, study_prompt, work_prompt,
@@ -1600,9 +1600,9 @@ def render(db,page,args,error='',form_data=None):
             f'</div>'
         )
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{PAGES[page]} · Four Systems</title><style>{(BASE/'style.css').read_text()}</style>
-    <main><header><strong>Four Systems</strong><div class="row"><small>{study_timer.today_ist():%a, %d %b %Y} · IST · Supabase Postgres</small>{auth_controls}</div></header>
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <title>{PAGES[page]} · Four Systems</title>{pwa.HEAD_TAGS}<style>{(BASE/'style.css').read_text()}</style>
+    <main><header><strong>Four Systems</strong><div class="row"><small>{study_timer.today_ist():%a, %d %b %Y} · IST · Supabase Postgres</small><button type="button" id="pwa-install" class="alt" hidden>Install app</button>{auth_controls}</div></header>
     <nav>{nav}</nav><h1>{heading}</h1><p>{subtitle}</p>{banner}{body}
     <footer>Supabase Postgres · Queued data in enabled modules goes to the assigned AI service. Save edits before changing tabs.</footer></main>
     <script>
@@ -1641,7 +1641,7 @@ def render(db,page,args,error='',form_data=None):
       jobKind.addEventListener('change', updateLimit);
       updateLimit();
     }}
-    </script></html>"""
+    {pwa.CLIENT_SCRIPT.replace('{', '{{').replace('}', '}}')}</script></html>"""
 
 def serve_private_media(db, raw_page):
     """Serve small authenticated Create preview assets (SRT/scenes/MP4 <=2 MB) without public exposure."""
@@ -1687,6 +1687,17 @@ class Handler(BaseHTTPRequestHandler):
         raw_page = url.path.strip('/')
         if self.headers.get('Host') != self.server.local_host:
             return self.send_error(403)
+        pwa_asset = pwa.serve_asset(raw_page)
+        if pwa_asset:
+            ctype, payload, extra_hdrs = pwa_asset
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            for hk, hv in extra_hdrs:
+                self.send_header(hk, hv)
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if raw_page.startswith('media/'):
             try:
                 self.ensure_db()

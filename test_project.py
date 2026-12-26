@@ -10,7 +10,7 @@ class WorkspaceChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             contracts.validate('study',contracts.example('study'),'No evidence.')
     def test_no_fallback_database(self):
-        for name in ('app.py','engine.py','manage.py','ui.py','database.py','git_inspect.py','analytics.py','study_timer.py','practice_paper.py','calendar_ics.py','web_auth.py','wsgi.py','omnibox.py','rules_engine.py','today_view.py'):
+        for name in ('app.py','engine.py','manage.py','ui.py','database.py','git_inspect.py','analytics.py','study_timer.py','practice_paper.py','calendar_ics.py','web_auth.py','wsgi.py','omnibox.py','pwa.py','rules_engine.py','today_view.py'):
             self.assertNotIn('sqlite3',(ROOT/name).read_text())
     def test_remote_settings(self):
         with self.assertRaises(ValueError):

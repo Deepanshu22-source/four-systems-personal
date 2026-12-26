@@ -3,7 +3,7 @@ import hmac
 from urllib.parse import parse_qsl
 import psycopg
 import app as core_app
-import calendar_ics, database, web_auth
+import calendar_ics, database, pwa, web_auth
 
 
 def _security_headers(secure):
@@ -12,7 +12,7 @@ def _security_headers(secure):
         ('X-Frame-Options', 'DENY'),
         ('X-Content-Type-Options', 'nosniff'),
         ('Referrer-Policy', 'same-origin'),
-        ('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'"),
+        ('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'"),
     ]
     if secure:
         headers.append(('Strict-Transport-Security', 'max-age=63072000; includeSubDomains'))
@@ -43,13 +43,15 @@ def _read_post(environ):
 
 
 def _respond(start_response, status, body_bytes, content_type='text/html; charset=utf-8', extra_headers=None, secure=True):
+    extra = list(extra_headers or ())
+    override_keys = {k.lower() for k, _ in extra}
+    base_sec = [(k, v) for k, v in _security_headers(secure) if k.lower() not in override_keys]
     headers = [
         ('Content-Type', content_type),
         ('Content-Length', str(len(body_bytes))),
-        *_security_headers(secure),
+        *base_sec,
+        *extra,
     ]
-    if extra_headers:
-        headers.extend(extra_headers)
     start_response(status, headers)
     return [body_bytes]
 
@@ -77,6 +79,11 @@ def application(environ, start_response):
 
     method = environ.get('REQUEST_METHOD', 'GET').upper()
     path = (environ.get('PATH_INFO') or '/').strip('/')
+    if method == 'GET':
+        pwa_asset = pwa.serve_asset(path)
+        if pwa_asset:
+            ctype, payload, extra_hdrs = pwa_asset
+            return _respond(start_response, '200 OK', payload, content_type=ctype, extra_headers=extra_hdrs, secure=secure)
     query_raw = environ.get('QUERY_STRING', '')
     qpairs = parse_qsl(query_raw)
     qargs = dict(qpairs)

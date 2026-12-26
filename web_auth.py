@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 from http.cookies import SimpleCookie
 import hashlib, hmac, os, secrets
+import pwa
 
 SCRYPT_N = 16384
 SCRYPT_R = 8
@@ -148,10 +149,10 @@ def login_html(style_css, error_msg='', next_path='/today'):
     safe_next = next_path if isinstance(next_path, str) and next_path.startswith('/') and not next_path.startswith('//') else '/today'
     banner = f'<section class="tinted"><p><b>{h(error_msg)}</b></p></section>' if error_msg else ''
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Sign in · Four Systems</title><style>{style_css}</style>
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <title>Sign in · Four Systems</title>{pwa.HEAD_TAGS}<style>{style_css}</style>
     <main style="max-width:480px;padding-top:48px">
-    <header><strong>Four Systems</strong><small>Private Journal</small></header>
+    <header><strong>Four Systems</strong><div class="row"><small>Private Journal</small><button type="button" id="pwa-install" class="alt" hidden>Install app</button></div></header>
     {banner}
     <section><h2>Owner sign-in</h2>
     <p>Enter your private passphrase to open your study, build, content and weekly review dashboard.</p>
@@ -161,4 +162,4 @@ def login_html(style_css, error_msg='', next_path='/today'):
       <button style="width:100%;margin-top:8px">Sign in</button>
     </form></section>
     <footer>Protected by single-owner authentication and Supabase RLS. AI jobs execute only on your authorised Mac worker.</footer>
-    </main></html>"""
+    </main><script>{pwa.CLIENT_SCRIPT}</script></html>"""
